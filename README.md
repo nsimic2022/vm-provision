@@ -1,5 +1,7 @@
 # vm-provision
 
+📖 **Detaljno uputstvo: [UPUTSTVO.md](UPUTSTVO.md)** (otvara se i iz menija skripte: „? Uputstvo“)
+
 TUI skripta (bash + [gum](https://github.com/charmbracelet/gum)) za pripremu **Ubuntu servera kloniranog iz vCenter templejta**.
 Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao podrazumevane i pamti šta je urađeno (✓).
 

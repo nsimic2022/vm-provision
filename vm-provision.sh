@@ -1633,6 +1633,13 @@ reset_status() {
   while read -r n; do [[ -n $n ]] && rm -f "$STATE_DIR/step$((10#${n%%.*})).done"; done <<<"$sel"
 }
 
+# Uputstvo (UPUTSTVO.md pored skripte; link /usr/local/sbin/vm-provision se razrešava)
+show_manual() {
+  local doc; doc="$(dirname "$(readlink -f "$0")")/UPUTSTVO.md"
+  if [[ -f $doc ]]; then less "$doc"
+  else warn "Nema $doc – uradi: cd /opt/vm-provision && git pull"; pause; fi
+}
+
 main_menu() {
   local items i n title next sel idx sel_args
   while true; do
@@ -1644,13 +1651,14 @@ main_menu() {
       if is_done "$n"; then items+=("✓ $(printf '%02d' "$n"). $title")
       else items+=("○ $(printf '%02d' "$n"). $title"); [[ -z $next ]] && next="○ $(printf '%02d' "$n"). $title"; fi
     done
-    items+=("▶ Pokreni sve preostale korake redom" "↺ Resetuj status koraka" "☰ Prikaži log" "✗ Izlaz")
+    items+=("▶ Pokreni sve preostale korake redom" "↺ Resetuj status koraka" "☰ Prikaži log" "? Uputstvo" "✗ Izlaz")
     sel_args=(); [[ -n $next ]] && sel_args=(--selected "$next")
     sel=$(gum choose --height 24 --header "↑↓ izbor · Enter pokreni   (✓ urađeno, ○ nije)" "${sel_args[@]}" "${items[@]}") || break
     case $sel in
       "▶"*) run_all ;;
       "↺"*) reset_status ;;
       "☰"*) less +G "$LOG_FILE" ;;
+      "?"*) show_manual ;;
       "✗"*) break ;;
       *) idx=$(sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' <<<"$sel"); run_from $((10#$idx - 1)) ;;
     esac
