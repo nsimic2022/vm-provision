@@ -76,7 +76,8 @@ EOF
   # ---- 1) prepoznavanje OS-a (u podljusci, da se ne meša sa drugim distribucijama)
   (
     # shellcheck disable=SC1090
-    source "$SCRIPT"; detect_os
+    source "$SCRIPT"; detect_os; detect_profile
+    echo "PROFILE=$SYS_PROFILE"
     echo "OS_FAMILY=$OS_FAMILY PKG=$PKG SSH_SVC=$SSH_SVC ADMIN_GROUP=$ADMIN_GROUP NET_BACKEND=$NET_BACKEND MAJOR=$OS_MAJOR"
     echo "SERVICES=${SERVICES[*]}"
     os_supported && echo SUPPORTED=yes || echo SUPPORTED=no
@@ -95,13 +96,14 @@ EOF
     expect "Zabbix 7.0 URL" "ZBX70=https://repo.zabbix.com/zabbix/7.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_7.0+ubuntu${ver}_all.deb" "$W/detect.out"
   fi
   expect "verzija je podržana" "SUPPORTED=yes" "$W/detect.out"
+  expect "profil: iz templejta" "PROFILE=template" "$W/detect.out"
 
   # ---- 2) svaki korak u DRY-RUN režimu
   local st out rc
-  for st in step_info step_ntp step_update_start step_hostname step_identity step_disks \
+  for st in step_info step_ntp step_update_start step_base step_hostname step_identity step_disks \
             step_zabbix step_cynet step_user_rename step_services step_network step_final; do
     out="$W/$st.out"
-    /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; ZBX_CONF="$2"; "$3"' _ "$SCRIPT" "$W/zabbix_agent2.conf" "$st" > "$out" 2>&1 </dev/null; rc=$?
+    /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; detect_profile; ZBX_CONF="$2"; "$3"' _ "$SCRIPT" "$W/zabbix_agent2.conf" "$st" > "$out" 2>&1 </dev/null; rc=$?
     ((rc == 124)) && { fail "$st – ZAGLAVIO (20 s) – poslednje: $(grep -E '\[gum' "$out" | tail -1)"; continue; }
     if grep -qE 'syntax error|unbound variable|command not found|bad substitution|bad array subscript|integer expression expected' "$out"; then
       fail "$st – bash greška: $(grep -m1 -E 'syntax error|unbound variable|command not found|bad substitution|bad array|integer expression' "$out")"
@@ -147,6 +149,12 @@ EOF
   fi
   expect "Hostname: hostnamectl"            '$ hostnamectl set-hostname srv-test01'    "$W/step_hostname.out"
   expect "User: usermod -l"                 '$ usermod -l noviuser'                    "$W/step_user_rename.out"
+  expect "User: usermod -d -m"              '$ usermod -d /home/noviuser -m noviuser'  "$W/step_user_rename.out"
+  expect "User: groupmod -n"                '$ groupmod -n noviuser'                   "$W/step_user_rename.out"
+  if [[ $fam == rhel ]]; then expect "User: dodat u wheel" '$ usermod -aG wheel noviuser' "$W/step_user_rename.out"
+  else expect "User: dodat u sudo" '$ usermod -aG sudo noviuser' "$W/step_user_rename.out"; fi
+  expect "User: provera id + ls /home"      '$ ls -la /home'                           "$W/step_user_rename.out"
+  expect "Osnovni paketi: templejt ima sve" 'Svi osnovni paketi su već instalirani'    "$W/step_base.out"
   expect "Diskovi: pregled i izlaz"         'LVM'                                      "$W/step_disks.out"
 
   # ---- 4) Zabbix kad agent NIJE instaliran → instalacija iz zvaničnog repoa
@@ -164,9 +172,71 @@ EOF
   [[ ${KEEP:-0} == 1 ]] && echo "    (izlazi: $W)" || rm -rf "$W"
 }
 
+# ============================================================================
+#  Sistem podignut OD NULE: nema open-vm-tools, zabbix-agent2, Cynet-a ni usera
+#  iz templejta; Cynet installer je na CD-ROM-u (ISO u vCenter-u)
+# ============================================================================
+run_fresh() {
+  local fx=$1 name; name=$(basename "$fx"); CUR="$name (od nule)"
+  local W; W=$(mktemp -d)
+  local fam=rhel; [[ $name == ubuntu-* ]] && fam=debian
+  local grp=wheel; [[ $fam == debian ]] && grp=sudo
+  mkdir -p "$W/state" "$W/backup" "$W/emptyauto" "$W/cdrom/DOMEN-X"
+  touch "$W/cdrom/DOMEN-X/cy_easyinstall" "$W/cdrom/DOMEN-X/cy_uninstall.sh" "$W/cdrom/DOMEN-X/CynetEPSArguments.txt"
+  export PATH="$T/mock:$PATH" MOCK_LOG="$W/mock.log" GUM_ANSWERS="$W/answers"
+  export OS_RELEASE_FILE=$fx DRY_RUN=1 VMPROV_SOURCE_ONLY=1 AUTO_DIR="$W/emptyauto" OLD_USER_DEFAULT=nepostojeci
+  export VMPROV_STATE_DIR="$W/state" VMPROV_LOG_FILE="$W/vmprov.log" VMPROV_BACKUP_ROOT="$W/backup"
+  export MOCK_FAMILY=$fam MOCK_INSTALLED="" MOCK_CDROM="$W/cdrom" MOCK_VIRT=vmware MOCK_ADMINS="root"
+  if [[ $fam == rhel ]]; then export MOCK_UNITS="sshd" MOCK_FW=firewalld MOCK_SELINUX=Enforcing NET_BACKEND_OVERRIDE=nm
+  else export MOCK_UNITS="ssh ssh.socket" MOCK_FW=none MOCK_SELINUX=Disabled NET_BACKEND_OVERRIDE=netplan; fi
+  printf '%s\t%s\n' \
+    'Odakle instalirati Cynet' 'CD-ROM' \
+    'Nema usera'               'Napravi' \
+    '^› Username'              'adminuser' \
+    'Privremeni user'          '' \
+    'NTP serveri'              'ntp1.lab.local' > "$GUM_ANSWERS"
+
+  echo "── $name – SISTEM OD NULE ($fam)"
+  ( source "$SCRIPT"; detect_os; detect_profile; echo "PROFILE=$SYS_PROFILE"; echo "MISSING=$(sys_missing | paste -sd, -)" ) > "$W/detect.out" 2>&1
+  expect "profil: čist sistem" "PROFILE=fresh" "$W/detect.out"
+  expect "nedostaje open-vm-tools, zabbix, Cynet" "MISSING=open-vm-tools,zabbix-agent2,Cynet" "$W/detect.out"
+  local st out rc
+  for st in step_info step_base step_ntp step_cynet step_user_rename step_tmpadmin; do
+    out="$W/$st.out"
+    /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; detect_profile; "$2"' _ "$SCRIPT" "$st" > "$out" 2>&1 </dev/null; rc=$?
+    if ((rc == 124)); then fail "$st – ZAGLAVIO (20 s) – poslednje: $(grep -E '\[gum' "$out" | tail -1)"
+    elif grep -qE 'syntax error|unbound variable|command not found|bad substitution|bad array subscript' "$out"; then
+      fail "$st – bash greška: $(grep -m1 -E 'syntax error|unbound variable|command not found|bad substitution|bad array' "$out")"
+    elif ((rc != 0)); then fail "$st – izlazni kod $rc (poslednje: $(grep -vE '^\s*$|\[gum' "$out" | tail -1))"
+    else pass "$st prolazi"; fi
+  done
+  expect "pregled: profil čist sistem"        'Profil: čist sistem (od nule)'  "$W/step_info.out"
+  if [[ $fam == rhel ]]; then
+    expect "osnovni paketi: dnf open-vm-tools"  '$ dnf -y install open-vm-tools'   "$W/step_base.out"
+    expect "osnovni paketi: vmtoolsd start"     '$ systemctl enable --now vmtoolsd' "$W/step_base.out"
+  else
+    expect "osnovni paketi: apt open-vm-tools"  'apt-get install -y open-vm-tools'  "$W/step_base.out"
+    expect "osnovni paketi: open-vm-tools start" '$ systemctl enable --now open-vm-tools' "$W/step_base.out"
+  fi
+  expect "osnovni paketi: chrony ponuđen"      'chrony – NTP'                       "$W/step_base.out"
+  expect "Cynet: nađen CD-ROM"                 'CD-ROM / ISO: /dev/sr0 (CYNET_ISO)' "$W/step_cynet.out"
+  expect "Cynet: domen sa CD-a"                'Domen: DOMEN-X'                     "$W/step_cynet.out"
+  expect "Cynet: kopija sa CD-a na disk"       "\$ cp -a $W/cdrom/DOMEN-X/. /root/cynet-install/DOMEN-X/" "$W/step_cynet.out"
+  expect "Cynet: pokretanje iz kopije"         '/root/cynet-install/DOMEN-X/cy_easyinstall' "$W/step_cynet.out"
+  expect "Cynet: ponudi izbacivanje CD-a"      'Odmontirati i izbaciti CD'          "$W/step_cynet.out"
+  expect "User: nov user sa admin pravom"      "\$ useradd -m -s /bin/bash -G $grp adminuser" "$W/step_user_rename.out"
+  expect "Privremeni user: preskočeno"         'Nema privremenog usera'             "$W/step_tmpadmin.out"
+  [[ ${KEEP:-0} == 1 ]] && echo "    (izlazi: $W)"
+  unset MOCK_CDROM OLD_USER_DEFAULT
+}
+
 fixtures=("$T"/os-release/*)
 [[ $# -gt 0 ]] && fixtures=("${@/#/$T/os-release/}")
 for fx in "${fixtures[@]}"; do run_os "$fx"; done
+# od nule: starija i novija verzija iz obe familije (ili samo tražene)
+fresh=("$T/os-release/ubuntu-20.04" "$T/os-release/ubuntu-26.04" "$T/os-release/rhel-8.10" "$T/os-release/rocky-9.6" "$T/os-release/almalinux-10.0")
+[[ $# -gt 0 ]] && fresh=("${fixtures[@]}")
+for fx in "${fresh[@]}"; do run_fresh "$fx"; done
 echo
 echo "══ Rezultat: $PASS prošlo, $FAIL palo ══"
 ((FAIL)) && printf '  ✗ %s\n' "${FAILS[@]}"

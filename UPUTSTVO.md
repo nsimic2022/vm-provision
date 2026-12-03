@@ -1,6 +1,6 @@
-# vm-provision – uputstvo
+# vm-provision – priprema multi-OS Linux servera
 
-Uputstvo za pripremu Linux servera koji je kloniran iz vCenter templejta, korak po korak.
+Uputstvo za pripremu Linux servera, korak po korak: i mašine **klonirane iz vCenter templejta** i sistema **podignutog od nule**.
 
 **Podržani sistemi** (skripta ih sama prepoznaje):
 
@@ -11,6 +11,13 @@ Uputstvo za pripremu Linux servera koji je kloniran iz vCenter templejta, korak 
 
 Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da li da nastavi.
 
+**Dva profila** (skripta ih prepoznaje sama i prikazuje u zaglavlju menija):
+
+| Profil | Kako se prepoznaje | Razlika |
+|--------|--------------------|---------|
+| **iz templejta** | postoje open-vm-tools, zabbix-agent2, Cynet i user iz templejta (`ubuntu`) | sve se proverava i podešava; user iz templejta se preimenuje; privremeni admin (onaj ko je pokrenuo skriptu) se na kraju briše |
+| **čist sistem (od nule)** | nedostaje bar 3 od te 4 stvari | korak 4 nudi instalaciju onoga što fali (open-vm-tools, LVM, growpart, chrony...); zabbix-agent2 se instalira u koraku 8; Cynet može sa CD-ROM-a (ISO); umesto preimenovanja nudi pravljenje novog usera sa admin pravom; privremeni admin nije obavezan |
+
 ---
 
 ## Sadržaj
@@ -20,9 +27,9 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 3. [Priprema templejta (radi se jednom)](#3-priprema-templejta-radi-se-jednom)
 4. [Tok rada za novu mašinu](#4-tok-rada-za-novu-mašinu)
 5. [Rad sa menijem](#5-rad-sa-menijem)
-6. [Koraci 1–14 detaljno](#6-koraci-114-detaljno)
-7. [Korak 6 – diskovi i storage](#7-korak-6--diskovi-i-storage)
-8. [Korak 12 – mreža (netplan / NetworkManager) i auto-rollback](#8-korak-12--mreža-netplan--networkmanager-i-auto-rollback)
+6. [Koraci 1–15 detaljno](#6-koraci-115-detaljno)
+7. [Korak 7 – diskovi i storage](#7-korak-7--diskovi-i-storage)
+8. [Korak 13 – mreža (netplan / NetworkManager) i auto-rollback](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollback)
 9. [Gde se šta čuva](#9-gde-se-šta-čuva)
 10. [Vraćanje iz bekapa](#10-vraćanje-iz-bekapa)
 11. [Ažuriranje skripte](#11-ažuriranje-skripte)
@@ -46,7 +53,9 @@ Ništa se ne izvršava samo od sebe. Za svaku izmenu se pita „Da/Ne“.
 
 ---
 
-## 2. Šta templejt mora da ima
+## 2. Šta templejt treba da ima
+
+Za sistem podignut od nule ništa od ovoga nije obavezno: ono što nedostaje skripta ponudi da instalira (koraci 4, 8 i 9).
 
 | Šta | Zašto |
 |-----|-------|
@@ -56,7 +65,7 @@ Ništa se ne izvršava samo od sebe. Za svaku izmenu se pita „Da/Ne“.
 | Mrežna konfiguracija sa IP adresom, gateway-om i **DNS-om za tu lokaciju** (netplan na Ubuntu, NetworkManager konekcija na RHEL) | skripta čita DNS odatle; ništa nije upisano u skripti |
 | NTP serveri za tu lokaciju (chrony / timesyncd), ako ih koristite | skripta ih čita i nudi kao podrazumevane |
 | Internet sa te IP adrese | za `apt` i Cynet instalaciju |
-| Folder sa Cynet domenima, npr. `/root/auto/<domen>/` | u svakom domen folderu `cy_easyinstall`, `CynetEPSArguments.txt`, `cy_uninstall.sh` |
+| Folder sa Cynet domenima, npr. `/root/auto/<domen>/` – **ili Cynet ISO u CD/DVD drajvu** | u svakom domen folderu `cy_easyinstall`, `CynetEPSArguments.txt`, `cy_uninstall.sh` |
 | `open-vm-tools` | proverava se |
 | `zabbix-agent2` (nije obavezan) | ako ga nema, skripta ga instalira iz zvaničnog Zabbix repozitorijuma |
 | `git`, a po želji i `gum` | `gum` se instalira sam ako ga nema (apt ili dnf repo) |
@@ -114,25 +123,27 @@ vCenter: Clone → CPU / RAM / diskovi (proširi postojeći ili dodaj nov)
 Login kao privremeni admin (stara IP adresa, stari VLAN)
    │  sudo vm-provision
    ▼
-Koraci 1–11   NTP, update, hostname, ključevi, diskovi, Zabbix, Cynet,
-              preimenovanje usera, update, servisi
+Koraci 1–12   NTP, update, osnovni paketi, hostname, ključevi, diskovi,
+              Zabbix, Cynet, user (preimenovanje / nov), update, servisi
    │
    ▼
-Korak 12      mreža (netplan / nmcli) → nova IP (auto-rollback za 10 min)
+Korak 13      mreža (netplan / nmcli) → nova IP (auto-rollback za 10 min)
    │          vCenter: mrežni adapter → novi VLAN / Port Group
    ▼
 Login kao NOVI user na NOVOJ IP
    │  sudo vm-provision  → „Radi – OTKAŽI rollback“
    ▼
-Korak 13      brisanje privremenog admina
-Korak 14      završna provera + izveštaj + reboot
+Korak 14      brisanje privremenog admina
+Korak 15      završna provera + izveštaj + reboot
 ```
 
 Zašto je baš ovim redom:
 - **NTP (2) ide prvo**, jer pogrešno vreme ume da pokvari `apt`/`dnf` (potpisi repozitorijuma) i Cynet instalaciju.
-- **Hostname (4) ide pre Cynet-a (8)**, jer se Cynet registruje pod imenom mašine.
-- **Zabbix (7), Cynet (8) i update (10) idu pre promene mreže (12)**, dok mašina još sigurno ima internet sa stare IP adrese.
-- **Privremeni admin se briše (13) tek kad se uloguješ kao novi user**, jer user ne može da obriše samog sebe.
+- **Hostname (5) ide pre Cynet-a (9)**, jer se Cynet registruje pod imenom mašine.
+- **Zabbix (8), Cynet (9) i update (11) idu pre promene mreže (13)**, dok mašina još sigurno ima internet sa stare IP adrese.
+- **Osnovni paketi (4) idu odmah posle update-a**, da bi diskovi, Zabbix i ostalo imali potrebne alate.
+- **Novi user dobija admin pravo (10)** (`sudo` / `wheel`) pre nego što se privremeni admin obriše.
+- **Privremeni admin se briše (14) tek kad se uloguješ kao novi user**, jer user ne može da obriše samog sebe.
 
 ---
 
@@ -140,7 +151,7 @@ Zašto je baš ovim redom:
 
 ```bash
 sudo vm-provision               # glavni meni
-sudo vm-provision --step 7      # odmah korak 7
+sudo vm-provision --step 8      # odmah korak 8
 sudo vm-provision --dry-run     # samo prikazuje komande, NIŠTA ne menja
 sudo vm-provision --list        # lista koraka
 ```
@@ -166,8 +177,8 @@ sudo vm-provision --list        # lista koraka
 
 **Posle svakog koraka** biraš šta dalje:
 ```
-Korak 07 završen ✓ – šta dalje?
-> → Nastavi: ○ 08. Cynet ...
+Korak 08 završen ✓ – šta dalje?
+> → Nastavi: ○ 09. Cynet ...
   ↻ Ponovi ovaj korak
   ☰ Povratak u meni
   ✗ Izlaz iz skripte
@@ -189,7 +200,7 @@ $ systemctl restart zabbix-agent2           ← tačna komanda koja se izvršava
 
 ---
 
-## 6. Koraci 1–14 detaljno
+## 6. Koraci 1–15 detaljno
 
 ### 1. Pregled sistema
 Ne menja ništa. Prikazuje prepoznati OS i šta skripta za njega koristi (paketi, mreža, ssh, admin grupa), hostname, CPU i RAM, korisnike, machine-id, SELinux i firewall, mrežu, vreme i NTP, diskove i LVM, netplan fajlove ili NM konekcije i stanje servisa. Korisno je da vidiš stanje pre izmena.
@@ -210,13 +221,24 @@ Ne menja ništa. Prikazuje prepoznati OS i šta skripta za njega koristi (paketi
 - **RHEL**: `dnf makecache` → `dnf upgrade` → `dnf autoremove`. Izmenjeni konfiguracioni fajlovi ostaju, a nova verzija se sačuva kao `.rpmnew`.
 - prikaže verziju `zabbix-agent2` i upozori ako sistem traži reboot (`/var/run/reboot-required` ili `dnf needs-restarting -r`)
 
-### 4. Promena hostname-a
+### 4. Osnovni paketi
+- prikaže **profil** (iz templejta / čist sistem), šta nedostaje i vrstu virtualizacije
+- ponudi listu paketa koji fale, sve označeno; Space označava ili odznačava, Enter instalira:
+  - `open-vm-tools` – samo na VMware-u (vCenter vidi IP i hostname, radi čist shutdown i quiesce snapshot)
+  - `lvm2`, `parted`, `growpart` (`cloud-guest-utils` / `cloud-utils-growpart`) – za diskove
+  - `curl`, `git` – Zabbix repo i ažuriranje skripte
+  - `chrony` – ako nema nijednog NTP servisa
+  - `policycoreutils-python-utils` – na RHEL-u sa uključenim SELinux-om
+- posle instalacije uključi `vmtoolsd` / `open-vm-tools` i chrony
+- na mašini iz templejta obično samo napiše „Svi osnovni paketi su već instalirani“
+
+### 5. Promena hostname-a
 - pita za novo ime (slova, brojevi, crtica)
 - `hostnamectl set-hostname`, ispravka `127.0.1.1` u `/etc/hosts`
 - kaže cloud-init-u da ne vraća staro ime posle reboot-a (`preserve_hostname: true`)
 - bekap `/etc/hosts` i `/etc/hostname`
 
-### 5. Identitet klona: SSH ključevi i machine-id
+### 6. Identitet klona: SSH ključevi i machine-id
 Svi klonovi imaju iste ključeve kao templejt, a to se mora promeniti.
 
 **SSH host ključevi**
@@ -230,10 +252,10 @@ Posle ovoga tvoj SSH klijent prijavljuje „REMOTE HOST IDENTIFICATION HAS CHANG
 
 **machine-id** – pravi novi `/etc/machine-id`, jer klonovi ne smeju imati isti.
 
-### 6. Diskovi i storage
-Ima svoj podmeni, opisan u [poglavlju 7](#7-korak-6--diskovi-i-storage).
+### 7. Diskovi i storage
+Ima svoj podmeni, opisan u [poglavlju 7](#7-korak-7--diskovi-i-storage).
 
-### 7. Zabbix agent2
+### 8. Zabbix agent2
 **Ako agent nije instaliran**, skripta ponudi instalaciju:
 - **zvanični Zabbix repozitorijum** (preporučeno), verzija **7.4** ili **7.0 LTS**. Agent ne sme biti noviji od Zabbix servera/proxy-ja.
   - Ubuntu: `zabbix-release_latest_<verzija>+ubuntu<20.04…26.04>_all.deb` → `dpkg -i` → `apt install zabbix-agent2`
@@ -259,39 +281,62 @@ Zatim prikaže trenutne vrednosti iz `zabbix_agent2.conf` i iz `zabbix_agent2.d/
   - veza ka ServerActive:10051, samo ako su active checks uključeni
   - greške u logu, i to samo od poslednjeg pokretanja agenta; kad su active checks isključeni, greške o njima se ne računaju
 
-### 8. Cynet
-- pronađe folder sa domenima i ponudi listu domena iz podfoldera
+### 9. Cynet
+- prvo proveri postojeću instalaciju (za deinstalaciju izvor nije potreban)
+- **izvor installera** – skripta ponudi ono što nađe:
+  - **folder na disku** (`/auto`, `/root/auto`, `/opt/auto`, `/srv/auto` ili pretraga)
+  - **CD-ROM / ISO** – Cynet ISO ubačen u vCenter-u (*VM → Edit Settings → CD/DVD drive → Datastore ISO File → ✓ Connected*); skripta ga montira samo za čitanje
+  - „Ponovo proveri“ – kad tek ubaciš ISO (radi i rescan)
+  - ručni unos putanje
+- domeni se čitaju iz podfoldera izvora; ako je installer u korenu ISO-a (ISO jednog domena), nema izbora domena
 - **ako je Cynet već instaliran**, pita: ništa (samo provera) / deinstaliraj / deinstaliraj pa instaliraj ponovo / instaliraj ponovo preko postojeće
 - instalacija: `cd <folder>/<domen> && ./cy_easyinstall`, iz foldera domena, da bi pročitao `CynetEPSArguments.txt` tog domena
+- **sa CD-a**: folder domena se prvo kopira u `/root/cynet-install/<domen>`, jer je CD samo za čitanje, pa se installer pokreće iz kopije; posle instalacije ponudi odmontiranje i izbacivanje CD-a (zatim u vCenter-u isključi ISO)
 - `cy_uninstall.sh` se **nikad** ne bira kao installer
 - deinstalacija: `cy_uninstall.sh` iz istog domena; ako ga nema, uklanjanje Cynet paketa (`apt purge` / `dnf remove`). Na kraju proveri da nema ni servisa ni paketa.
 - posle instalacije: provera `cyservice` (status, broj restartova) i `vmtoolsd`
 - upozorava ako hostname još nije promenjen ili nema interneta
 
-### 9. Preimenovanje usera
-- user iz templejta → novi user. Na Ubuntu je podrazumevan `ubuntu`; ako takvog usera nema (npr. na RHEL-u), skripta ponudi listu postojećih usera.
-- komande: `usermod -l`, premeštanje home foldera (`usermod -d -m`), preimenovanje grupe (`groupmod -n`), ime i prezime (`chfn`)
+### 10. User – preimenovanje ili nov user
+**Preimenovanje usera iz templejta** (podrazumevan je `ubuntu`), istim komandama kao ručno:
+```bash
+usermod -l noviuser stariuser                 # novo ime
+usermod -d /home/noviuser -m noviuser         # premešta home folder
+groupmod -n noviuser stariuser                # preimenuje grupu
+chfn -f "Ime Prezime" noviuser                # puno ime (opciono)
+usermod -aG sudo noviuser                     # admin pravo (na RHEL-u: wheel)
+id noviuser; ls -la /home                     # provera
+```
+- grupe se nasleđuju sa preimenovanjem (isti UID), a admin grupa (`sudo` / `wheel`) se dodaje i eksplicitno; ako je posle toga novi user nema, korak javlja grešku, pa se privremeni admin ne sme brisati
+
+**Ako usera iz templejta nema** (sistem od nule), skripta ponudi:
+- preimenovanje nekog od postojećih usera
+- **pravljenje novog usera sa admin pravom**: `useradd -m -s /bin/bash -G sudo|wheel`, lozinka i (po želji) kopiranje SSH ključeva trenutnog usera
+- preskakanje
+
+Ostalo:
 - ispravlja `/etc/sudoers.d` fajlove u kojima se pominje stari user (uz proveru sa `visudo`)
 - postavlja lozinku; unosi se dva puta i nigde se ne upisuje
 - ako je stari user ulogovan, ponudi da ugasi njegove sesije
 - ne može da preimenuje usera kojim si trenutno ulogovan
 
-### 10. Update sistema – završni
+### 11. Update sistema – završni
 Isto kao korak 3. Pokreće se dok je mašina još na staroj mreži.
 
-### 11. Provera servisa
+### 12. Provera servisa
 Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže status, autostart, PID i od kada servis radi, plus dodatne podatke (verzije, broj restartova Cynet-a, `ssh.socket`). Za servis koji ne radi ponudi `enable --now` i prikaže poslednje linije loga. Na kraju ponovi proveru Zabbix-a.
 
-### 12. Mreža (netplan / NetworkManager)
-Opisano u [poglavlju 8](#8-korak-12--mreža-netplan--networkmanager-i-auto-rollback).
+### 13. Mreža (netplan / NetworkManager)
+Opisano u [poglavlju 8](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollback).
 
-### 13. Brisanje privremenog admina
+### 14. Brisanje privremenog admina
 - **pokreće se kao NOVI user** (ili drugi sudo user), jer user ne može da obriše samog sebe
 - privremeni admin je user koji je **prvi pokrenuo skriptu** na tom klonu; skripta ga zapamti i ponudi
+- na sistemu od nule privremeni admin nije obavezan: prazan unos preskače korak
 - proveri da postoji drugi user u admin grupi (`sudo` na Ubuntu, `wheel` na RHEL); inače prekida, da ne bi ostao bez pristupa
 - gasi sesije i procese, nudi brisanje njegovih `sudoers.d` fajlova, pa `userdel -r` i brisanje home foldera
 
-### 14. Završna provera i izveštaj
+### 15. Završna provera i izveštaj
 Proverava:
 - hostname i `/etc/hosts`
 - novog usera i da je u admin grupi (`sudo` / `wheel`)
@@ -306,7 +351,7 @@ Pravi izveštaj `/root/vm-provision-report-<host>-<datum>.txt` (OS, IP adrese, r
 
 ---
 
-## 7. Korak 6 – diskovi i storage
+## 7. Korak 7 – diskovi i storage
 
 U podmeniju biraš scenario prema onome što je urađeno u vCenter-u. Posle svake operacije vraćaš se u podmeni, pa ih možeš uraditi koliko god treba. Izlaz je stavka „← Gotovo, nazad“.
 
@@ -353,7 +398,7 @@ Kasnije, kad baza poraste: u vCenter-u povećaš sdc → opcija A → izabereš 
 
 ---
 
-## 8. Korak 12 – mreža (netplan / NetworkManager) i auto-rollback
+## 8. Korak 13 – mreža (netplan / NetworkManager) i auto-rollback
 
 Skripta sama bira način: **netplan** na Ubuntu, **NetworkManager (`nmcli`)** na RHEL-u. Unos, prikaz izmena, bekap i auto-rollback izgledaju isto.
 
@@ -476,7 +521,7 @@ Link `vm-provision` odmah pokreće novu verziju.
 ## 12. Rešavanje problema
 
 **„Missing privilege separation directory: /run/sshd“** (Ubuntu)
-Na 22.04 i novijim ssh radi preko `ssh.socket`, a systemd briše `/run/sshd` pri restartu ssh-a. Skripta to ispravlja sama (koraci 3, 5 i 10). Ručno:
+Na 22.04 i novijim ssh radi preko `ssh.socket`, a systemd briše `/run/sshd` pri restartu ssh-a. Skripta to ispravlja sama (koraci 3, 6 i 11). Ručno:
 ```bash
 mkdir -p /etc/systemd/system/ssh.service.d
 printf '[Service]\nRuntimeDirectoryPreserve=yes\n' > /etc/systemd/system/ssh.service.d/10-keep-rundir.conf
@@ -501,16 +546,16 @@ Proveri da li su NTP serveri dostupni (UDP 123) i šta kaže `chronyc sources -v
 Za novu verziju OS-a Zabbix ponekad kasni sa paketima. Proveri da li postoji paket za tvoju verziju na `repo.zabbix.com`, izaberi drugu Zabbix verziju (7.0 LTS) ili instaliraj iz repozitorijuma distribucije.
 
 **RHEL: Zabbix server ne dobija podatke (passive checks)**
-Port 10050/tcp je zatvoren na firewalld-u. U koraku 7 skripta ponudi da ga otvori, a ručno: `firewall-cmd --permanent --add-port=10050/tcp && firewall-cmd --reload`.
+Port 10050/tcp je zatvoren na firewalld-u. U koraku 8 skripta ponudi da ga otvori, a ručno: `firewall-cmd --permanent --add-port=10050/tcp && firewall-cmd --reload`.
 
 **Zabbix: „cannot connect to [127.0.0.1]:10051“**
-U `ServerActive=` je ostala podrazumevana vrednost iz paketa. U koraku 7 izaberi „Isključi active checks“ ili upiši pravi server.
+U `ServerActive=` je ostala podrazumevana vrednost iz paketa. U koraku 8 izaberi „Isključi active checks“ ili upiši pravi server.
 
 **Cynet: „nisam našao installer“**
-Skripta ispiše sadržaj foldera. Installer mora da se zove `cy_easyinstall` (ili `cy*easyinstall.sh`) i da bude u `<folder>/<domen>/`, najviše 3 nivoa dublje.
+Ako nema foldera na disku, ubaci Cynet ISO u vCenter-u (CD/DVD drive → Datastore ISO File → ✓ Connected) i izaberi „Ponovo proveri“. Za folder ili ISO bez installera skripta ispiše sadržaj. Installer mora da se zove `cy_easyinstall` (ili `cy*easyinstall.sh`) i da bude u `<folder>/<domen>/`, najviše 3 nivoa dublje.
 
 **SSH: „REMOTE HOST IDENTIFICATION HAS CHANGED“**
-Očekivano posle koraka 5. Na svom računaru: `ssh-keygen -R <ip-adresa>`.
+Očekivano posle koraka 6. Na svom računaru: `ssh-keygen -R <ip-adresa>`.
 
 **Posle promene mreže ne mogu da se povežem**
 Proveri da li je mrežni adapter u vCenter-u na novom VLAN-u. Ako ne potvrdiš, auto-rollback za 10 minuta vraća staru mrežu. Sa vCenter konzole možeš odmah: `sudo vm-provision` → „Ne radi – vrati staru mrežu ODMAH“.
@@ -518,8 +563,8 @@ Proveri da li je mrežni adapter u vCenter-u na novom VLAN-u. Ako ne potvrdiš, 
 **`mount -a` pada posle dodavanja diska**
 Skripta je već vratila stari fstab. Proveri `lsblk -f` i `blkid`, pa pokušaj ponovo.
 
-**Korak 13: „ne može da obriše samog sebe“**
-Odjavi se, uloguj se kao novi user, pa: `sudo vm-provision --step 13`.
+**Korak 14: „ne može da obriše samog sebe“**
+Odjavi se, uloguj se kao novi user, pa: `sudo vm-provision --step 14`.
 
 **Treba pogledati šta se tačno izvršilo**
 U meniju „☰ Prikaži log“, ili `less +G /var/log/vm-provision.log`.
@@ -546,7 +591,7 @@ Boje: samo zelena (glavna), crvena (greške i upozorenja) i crna, osnovne ANSI b
 
 ## 14. Testovi
 
-Skripta ima automatske testove koji je prolaze **bez prave mašine**, za svih 15 podržanih verzija:
+Skripta ima automatske testove koji je prolaze **bez prave mašine**, za svih 15 podržanih verzija (profil „iz templejta“) i za 5 verzija u profilu „od nule“ (Cynet sa CD-ROM-a, nov user):
 Ubuntu 20.04/22.04/24.04/26.04, RHEL 8.10/9.6/10.0, Rocky 8/9/10, AlmaLinux 8/9/10 i CentOS Stream 9/10.
 
 ```bash

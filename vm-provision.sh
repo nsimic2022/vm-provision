@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  vm-provision.sh — TUI (gum) za pripremu kloniranog Linux templejta (vCenter)
+#  vm-provision.sh — TUI (gum) za pripremu multi-OS Linux servera
+#  (klon iz vCenter templejta ili sistem podignut od nule)
 #  Ubuntu 20.04/22.04/24.04/26.04 · RHEL/Rocky/Alma/CentOS Stream 8/9/10
 #
 #  Pokretanje:   sudo vm-provision
@@ -19,7 +20,7 @@ set -uo pipefail
 AUTO_DIR="${AUTO_DIR:-}"                  # folder sa domen podfolderima – prazno = sama traži
 AUTO_DIR_CANDIDATES=(/auto /root/auto /opt/auto /srv/auto)
 CYNET_SCRIPT="cy_easyinstall"             # Cynet installer u svakom domen folderu (binarni fajl, bez .sh)
-OLD_USER_DEFAULT="ubuntu"                 # user iz templejta koji se preimenuje
+OLD_USER_DEFAULT="${OLD_USER_DEFAULT:-ubuntu}"                # user iz templejta koji se preimenuje
 TEMP_USER_DEFAULT=""                      # privremeni admin; prazno = user koji je pokrenuo pripremu (pamti se)
 # DNS, search domen i NTP serveri se NE upisuju ovde – čitaju se sa mašine
 # (netplan / NetworkManager konekcija / chrony – svaki templejt ima svoje za lokaciju)
@@ -49,12 +50,13 @@ STEPS=(
   "step_info|Pregled sistema (OS, mreža, diskovi, servisi)"
   "step_ntp|Vreme i NTP (zona, NTP serveri, sinhronizacija)"
   "step_update_start|Update sistema – početni (apt / dnf)"
+  "step_base|Osnovni paketi (open-vm-tools, LVM, growpart...) – za sistem od nule"
   "step_hostname|Promena hostname-a (+ /etc/hosts, cloud-init)"
   "step_identity|Identitet klona: nove SSH host ključeve + machine-id"
   "step_disks|Diskovi i storage (meni: proširenje, novi disk/LVM, label, fstab, share)"
   "step_zabbix|Zabbix agent2 – instalacija ako ga nema + Server= / ServerActive= / Hostname="
-  "step_cynet|Cynet: instalacija / deinstalacija (izbor domena iz podfoldera)"
-  "step_user_rename|Preimenovanje usera iz templejta → novi user"
+  "step_cynet|Cynet: instalacija / deinstalacija (sa diska ili CD-ROM / ISO)"
+  "step_user_rename|User: preimenuj usera iz templejta → novi (ili napravi novog)"
   "step_update_end|Update sistema – završni"
   "step_services|Provera servisa (ssh/sshd, vmtoolsd, zabbix-agent2, cyservice)"
   "step_network|Mreža: bekap + nova IP/VLAN (netplan ili NetworkManager) + apply"
@@ -144,7 +146,7 @@ getvar() { ( [[ -f $VARS ]] && source "$VARS"; printf '%s' "${!1:-}" ); }
 # osim ako je to stari user iz templejta ili root.
 temp_user() {
   local t=${TEMP_USER_DEFAULT:-$(getvar TEMP_USER)}
-  if [[ -z $t && -n ${SUDO_USER:-} && $SUDO_USER != root && $SUDO_USER != "$OLD_USER_DEFAULT" && $SUDO_USER != "$(getvar NEW_USER)" ]]; then
+  if [[ -z $t && ${SYS_PROFILE:-template} == template && -n ${SUDO_USER:-} && $SUDO_USER != root && $SUDO_USER != "$OLD_USER_DEFAULT" && $SUDO_USER != "$(getvar NEW_USER)" ]]; then
     t=$SUDO_USER; setvar TEMP_USER "$t"
   fi
   echo "$t"
@@ -205,7 +207,7 @@ check_internet() {
   proxy=$(apt_proxy)
   if [[ -n $proxy ]]; then
     read -r h p <<<"$(url_hostport "$proxy")"
-    dim "  apt koristi proxy: $proxy"
+    dim "  $PKG koristi proxy: $proxy"
     if ! valid_ip "$h" && ! getent ahosts "$h" >/dev/null; then err "DNS ne razrešava proxy $h"; return 1; fi
     if tcp_ok "$h" "$p"; then ok "Internet preko proxy-ja $h:$p radi"; return 0; fi
     err "Proxy $h:$p nije dostupan"; return 1
@@ -760,6 +762,72 @@ nmcli connection up '$uuid'"
   net_apply "$iface" "$rb" nmcli connection up "$uuid"
 }
 
+# ============================ PROFIL: templejt ili čist sistem =================
+# Mašina iz templejta već ima open-vm-tools, zabbix-agent2, Cynet i usera iz templejta.
+# Ako nedostaje bar 3 od 4 – sistem je podignut od nule.
+SYS_PROFILE=""
+sys_missing() {  # ispisuje šta nedostaje (po jedna stavka u redu)
+  pkg_installed open-vm-tools || echo "open-vm-tools"
+  pkg_installed zabbix-agent2 || svc_exists zabbix-agent2 || echo "zabbix-agent2"
+  cy_installed                || echo "Cynet"
+  id "$OLD_USER_DEFAULT" &>/dev/null || echo "user $OLD_USER_DEFAULT (iz templejta)"
+}
+detect_profile() {
+  local n; n=$(sys_missing | wc -l)
+  if ((n >= 3)); then SYS_PROFILE=fresh; else SYS_PROFILE=template; fi
+}
+profile_name() { [[ $SYS_PROFILE == fresh ]] && echo "čist sistem (od nule)" || echo "iz templejta"; }
+
+# Kandidati za instalaciju: "prikaz|paket|razlog"
+base_candidates() {
+  local virt; virt=$(systemd-detect-virt 2>/dev/null || echo none)
+  if [[ $virt == vmware ]] && ! pkg_installed open-vm-tools; then echo "open-vm-tools|open-vm-tools|VMware gost: vCenter vidi IP/hostname, čist shutdown, quiesce snapshot"; fi
+  command -v lvs      >/dev/null || echo "lvm2|lvm2|LVM (diskovi)"
+  command -v parted   >/dev/null || echo "parted|parted|particije za nove diskove"
+  command -v growpart >/dev/null || echo "growpart|$(pkg_name growpart)|proširenje particije"
+  command -v curl     >/dev/null || echo "curl|curl|preuzimanje (Zabbix repo, provere)"
+  command -v git      >/dev/null || echo "git|git|ažuriranje vm-provision skripte"
+  [[ $(ntp_backend) == none ]]   && echo "chrony|chrony|NTP – tačno vreme"
+  if [[ $OS_FAMILY == rhel ]] && selinux_enforcing && ! command -v semanage >/dev/null; then
+    echo "semanage|$(pkg_name semanage)|SELinux konteksti (Samba share)"
+  fi
+  return 0
+}
+
+step_base() {
+  local -a cand names sel_pkgs
+  local line sel n p
+  section "Profil sistema"
+  box "Profil: $(profile_name)" "Nedostaje: $(sys_missing | paste -sd, - | sed 's/,/, /g' | sed 's/^$/ništa/')" \
+      "Virtualizacija: $(systemd-detect-virt 2>/dev/null || echo nepoznato)"
+  [[ $SYS_PROFILE == fresh ]] && info "Sistem je podignut od nule – zabbix-agent2 se instalira u koraku $(step_no step_zabbix), Cynet u koraku $(step_no step_cynet)."
+
+  section "Osnovni paketi"
+  mapfile -t cand < <(base_candidates)
+  if ((${#cand[@]} == 0)); then ok "Svi osnovni paketi su već instalirani"; return 0; fi
+  names=()
+  for line in "${cand[@]}"; do names+=("${line%%|*} – $(cut -d'|' -f3 <<<"$line")"); done
+  echo
+  sel=$(gum choose --no-limit --header "Space = označi/odznači, Enter = instaliraj označeno" \
+        --selected "$(IFS=,; echo "${names[*]}")" "${names[@]}") || return 1
+  [[ -z $sel ]] && { dim "  ništa nije izabrano"; return 0; }
+  sel_pkgs=()
+  while read -r n; do
+    [[ -z $n ]] && continue
+    for line in "${cand[@]}"; do [[ $n == "${line%%|*} –"* ]] && sel_pkgs+=("$(cut -d'|' -f2 <<<"$line")"); done
+  done <<<"$sel"
+  ((${#sel_pkgs[@]})) || return 0
+  pkg_install "${sel_pkgs[@]}" || return 1
+  for p in "${sel_pkgs[@]}"; do
+    case $p in
+      open-vm-tools) run "enable --now open-vm-tools" systemctl enable --now "$( [[ $OS_FAMILY == rhel ]] && echo vmtoolsd || echo open-vm-tools )" ;;
+      chrony)        run "enable --now chrony" systemctl enable --now "$(chrony_svc)" ;;
+    esac
+  done
+  [[ $DRY_RUN == 1 ]] || { svc_exists vmtoolsd && svc_check vmtoolsd; }
+  return 0
+}
+
 # ============================ KORACI ==========================================
 
 step_info() {
@@ -772,6 +840,8 @@ step_info() {
       "Machine-id: $(cat /etc/machine-id 2>/dev/null)" \
       "SELinux:    $(getenforce 2>/dev/null || echo 'nema')    Firewall: $(fw_type)"
   os_supported || warn "$OS_NAME nije na listi testiranih verzija"
+  detect_profile
+  box "Profil: $(profile_name)" "Nedostaje: $(sys_missing | paste -sd, - | sed 's/,/, /g' | sed 's/^$/ništa/')"
   section "Mreža"
   ip -br a; ip route show default
   section "Vreme / NTP"
@@ -1491,12 +1561,16 @@ zbx_verify() {
   return 0
 }
 
-# Pronalazi folder sa domen podfolderima u kojima je Cynet installer (imena se čitaju sa diska).
-# Redosled: AUTO_DIR iz podešavanja → zapamćen → poznate lokacije → pretraga → ručni unos
-# Cynet installer: tačno ime iz podešavanja ILI cy*easyinstall[.sh] (mala/velika slova),
-# do 3 nivoa ispod domen foldera (npr. <domen>/cy_easyinstall ili <domen>/cynet/CY_EasyInstall.sh)
+# ============================ CYNET ============================================
+# Izvor installera:  1) folder na disku (/auto, /root/auto... ili pretraga)
+#                    2) CD-ROM / ISO ubačen u vCenter-u (Cynet ISO)
+#                    3) ručno unesena putanja
+# Installer: tačno ime iz podešavanja ILI cy*easyinstall[.sh] (mala/velika slova).
 # Nikad ne sme da pokupi cy_uninstall.sh – zato ! -iname '*uninstall*'
 CY_FIND_EXPR=( \( -name "$CYNET_SCRIPT" -o -iname 'cy*easyinstall' -o -iname 'cy*easyinstall.sh' \) ! -iname '*uninstall*' )
+CDROM_MNT="${VMPROV_CDROM_MNT:-/mnt/vmprov-cdrom}"
+CY_FROM_CD=0; CY_CD_DEV=""
+
 cy_find() { find "$1" -maxdepth "${2:-3}" -type f "${CY_FIND_EXPR[@]}" 2>/dev/null | sort; }
 # /root/auto/<domen>/x/cy.sh → /root/auto ;  /auto/<domen>/cy.sh → /auto ;  /home/u/auto/<domen>/cy.sh → /home/u/auto
 cy_root_of() {
@@ -1509,32 +1583,76 @@ cy_root_of() {
 }
 auto_dir_ok() { [[ -d $1 && -n $(cy_find "$1" 4 | head -1) ]]; }
 
-find_auto_dir() {
+# Folder na disku – bez pitanja; vraća 1 ako ga nema
+find_auto_dir_quiet() {
   local c found saved
   saved=$(getvar AUTO_DIR)
   for c in "$AUTO_DIR" "$saved" "${AUTO_DIR_CANDIDATES[@]}"; do
-    [[ -n $c ]] && auto_dir_ok "$c" && { AUTO_DIR=$c; break; }
+    [[ -n $c && $c != "$CDROM_MNT" ]] && auto_dir_ok "$c" && { AUTO_DIR=$c; return 0; }
   done
-  if ! auto_dir_ok "${AUTO_DIR:-/nema}"; then
-    info "Tražim Cynet installer ($CYNET_SCRIPT) po disku..."
-    found=$(find /root /opt /srv /home /auto -maxdepth 5 -xdev -type f "${CY_FIND_EXPR[@]}" 2>/dev/null | head -1)
-    if [[ -n $found ]]; then
-      dim "  nađen: $found"
-      AUTO_DIR=$(cy_root_of "$found")
-    fi
+  found=$(find /root /opt /srv /home /auto -maxdepth 5 -xdev -type f "${CY_FIND_EXPR[@]}" 2>/dev/null | head -1)
+  [[ -n $found ]] && { AUTO_DIR=$(cy_root_of "$found"); auto_dir_ok "$AUTO_DIR" && return 0; }
+  AUTO_DIR=""; return 1
+}
+
+# ---- CD-ROM / ISO ----
+cdrom_devs()  { lsblk -dpno NAME,TYPE 2>/dev/null | awk '$2=="rom"{print $1}'; }
+cdrom_media() { local d; for d in $(cdrom_devs); do [[ -n $(blkid -o value -s TYPE "$d" 2>/dev/null) ]] && { echo "$d"; return 0; }; done; return 1; }
+cdrom_label() { blkid -o value -s LABEL "$1" 2>/dev/null; }
+# montira CD (samo za čitanje) ako već nije montiran; ispisuje mount point
+cdrom_mount() {
+  local dev=$1 mp
+  mp=$(findmnt -rno TARGET -S "$dev" 2>/dev/null | head -1)
+  if [[ -n $mp ]]; then echo "$mp"; return 0; fi
+  mkdir -p "$CDROM_MNT"
+  run "Montiranje $dev (samo za čitanje)" mount -o ro "$dev" "$CDROM_MNT" >&2 || return 1
+  echo "$CDROM_MNT"
+}
+cdrom_release() {
+  [[ $CY_FROM_CD == 1 && -n $CY_CD_DEV ]] || return 0
+  section "CD-ROM"
+  if confirm "Odmontirati i izbaciti CD ($CY_CD_DEV)? (u vCenter-u posle možeš da isključiš ISO)"; then
+    [[ $(findmnt -rno TARGET -S "$CY_CD_DEV" 2>/dev/null) == "$CDROM_MNT" ]] && run "umount $CDROM_MNT" umount "$CDROM_MNT"
+    command -v eject >/dev/null && run "eject $CY_CD_DEV" eject "$CY_CD_DEV"
   fi
-  if ! auto_dir_ok "${AUTO_DIR:-/nema}"; then
-    warn "Nisam našao Cynet installer automatski"
-    AUTO_DIR=$(ask_req "Putanja do foldera u kome su domen podfolderi" "/root/auto") || return 1
-    [[ -d $AUTO_DIR ]] || { err "Folder $AUTO_DIR ne postoji"; return 1; }
-    if ! auto_dir_ok "$AUTO_DIR"; then
-      err "U $AUTO_DIR nema fajla $CYNET_SCRIPT (do 4 nivoa dubine). Sadržaj:"
-      find "$AUTO_DIR" -maxdepth 2 | sort | sed 's/^/  /' | head -40
-      return 1
+}
+
+# Bira izvor installera: postavlja AUTO_DIR (koren u kome se traže domeni) i CY_FROM_CD
+cy_pick_source() {
+  local disk="" cd="" opts=() sel lbl p
+  CY_FROM_CD=0; CY_CD_DEV=""
+  while true; do
+    opts=()
+    find_auto_dir_quiet && disk=$AUTO_DIR || disk=""
+    cd=$(cdrom_media) || cd=""
+    [[ -n $disk ]] && opts+=("Folder na disku: $disk")
+    if [[ -n $cd ]]; then lbl=$(cdrom_label "$cd"); opts+=("CD-ROM / ISO: $cd${lbl:+ ($lbl)}"); fi
+    if [[ -z $disk && -z $cd ]]; then
+      gum style --border thick --border-foreground "$C_WARN" --padding "1 2" \
+        "Cynet installer nije nađen ni na disku ni na CD-ROM-u." \
+        "Ubaci Cynet ISO: vCenter → VM → Edit Settings → CD/DVD drive" \
+        "  → Datastore ISO File → izaberi ISO → ✓ Connected" \
+        "CD/DVD uređaji na mašini: $(cdrom_devs | xargs | sed 's/^$/nema/')"
     fi
-  fi
-  setvar AUTO_DIR "$AUTO_DIR"
-  ok "Cynet folder: $AUTO_DIR"
+    opts+=("↻ Ponovo proveri (ubacio sam ISO)" "✎ Unesi putanju ručno" "✗ Odustani")
+    sel=$(choose "Odakle instalirati Cynet?" "${opts[@]}") || return 1
+    case $sel in
+      "Folder na disku"*) AUTO_DIR=$disk; setvar AUTO_DIR "$AUTO_DIR"; ok "Izvor: $AUTO_DIR"; return 0 ;;
+      "CD-ROM"*)
+        p=$(cdrom_mount "$cd") || { err "Montiranje CD-a nije uspelo"; continue; }
+        if [[ $DRY_RUN != 1 ]] && ! auto_dir_ok "$p"; then
+          err "Na CD-u ($p) nema Cynet installera. Sadržaj:"; find "$p" -maxdepth 2 | sort | sed 's/^/  /' | head -30; continue
+        fi
+        AUTO_DIR=$p; CY_FROM_CD=1; CY_CD_DEV=$cd; ok "Izvor: CD-ROM $cd → $p"; return 0 ;;
+      "↻"*) run_sh "SCSI rescan (CD-ROM)" 'for h in /sys/class/scsi_host/host*/scan; do echo "- - -" > "$h"; done 2>/dev/null; true'
+            udevadm settle 2>/dev/null; sleep 2; continue ;;
+      "✎"*)
+        p=$(ask_req "Putanja do foldera sa installerom (ili domen podfolderima)" "/root/auto") || return 1
+        if auto_dir_ok "$p"; then AUTO_DIR=$p; setvar AUTO_DIR "$AUTO_DIR"; ok "Izvor: $p"; return 0; fi
+        err "U $p nema Cynet installera (do 4 nivoa dubine)"; continue ;;
+      *) return 1 ;;
+    esac
+  done
 }
 
 # ---- Cynet: provera instalacije i deinstalacija ----
@@ -1544,9 +1662,11 @@ cy_installed() { svc_exists cyservice || [[ -n $(cy_pkgs) ]]; }
 cy_uninstall() {
   local un="" d pkgs
   d=$(getvar DOMAIN)
-  # prvo uninstaller iz domena koji je korišćen, pa bilo koji
-  [[ -n $d && -f $AUTO_DIR/$d/cy_uninstall.sh ]] && un="$AUTO_DIR/$d/cy_uninstall.sh"
-  [[ -z $un ]] && un=$(find "$AUTO_DIR" -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
+  find_auto_dir_quiet >/dev/null 2>&1 || true
+  # prvo uninstaller iz domena koji je korišćen, pa bilo koji (disk, pa kopija sa CD-a)
+  [[ -n $d && -n $AUTO_DIR && -f $AUTO_DIR/$d/cy_uninstall.sh ]] && un="$AUTO_DIR/$d/cy_uninstall.sh"
+  [[ -z $un && -n $AUTO_DIR ]] && un=$(find "$AUTO_DIR" -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
+  [[ -z $un ]] && un=$(find /root/cynet-install -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
   pkgs=$(cy_pkgs)
   box "Deinstalacija Cynet-a" \
       "Uninstaller:  ${un:-nije nađen}" \
@@ -1555,7 +1675,7 @@ cy_uninstall() {
   err "Posle deinstalacije mašina ostaje BEZ Cynet zaštite."
   confirm "Deinstalirati Cynet?" || return 1
   if [[ -n $un ]]; then
-    chmod +x "$un"
+    run "chmod +x $un" chmod +x "$un"
     ( cd "$(dirname "$un")" && run_tty "Cynet deinstalacija" "./$(basename "$un")" ) || warn "Uninstaller je vratio grešku – proveravam stanje"
   elif [[ -n $pkgs ]]; then
     warn "Nema cy_uninstall.sh – uklanjam pakete preko $PKG"
@@ -1565,7 +1685,6 @@ cy_uninstall() {
   fi
   [[ $DRY_RUN == 1 ]] && return 0
   sleep 5; systemctl daemon-reload
-  # provera da je stvarno uklonjen
   if systemctl is-active --quiet cyservice 2>/dev/null; then err "cyservice i dalje radi"; return 1; fi
   pkgs=$(cy_pkgs)
   if [[ -n $pkgs ]]; then
@@ -1578,10 +1697,8 @@ cy_uninstall() {
 }
 
 step_cynet() {
-  local dom dir inst
-  local -a cands
-  section "Cynet folder"
-  find_auto_dir || return 1
+  local dom dir inst rel copy
+  local -a cands doms
 
   section "Postojeća instalacija"
   if cy_installed; then
@@ -1600,36 +1717,53 @@ step_cynet() {
       Deinstaliraj*) cy_uninstall || return 1 ;;
       *)             : ;;
     esac
+  else
+    dim "  Cynet nije instaliran"
   fi
+
+  section "Izvor installera"
+  cy_pick_source || return 1
 
   section "Izbor domena"
-  mapfile -t doms < <(find "$AUTO_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
-  ((${#doms[@]})) || { err "Nema domen foldera u $AUTO_DIR"; return 1; }
-  dom=$(choose "Domen (folder u $AUTO_DIR)" "${doms[@]}") || return 1
-  setvar DOMAIN "$dom"
-  mapfile -t cands < <(cy_find "$AUTO_DIR/$dom" 3)
-  if ((${#cands[@]} == 0)); then
-    err "U $AUTO_DIR/$dom nema Cynet installera. Sadržaj:"
-    find "$AUTO_DIR/$dom" -maxdepth 2 | sort | sed 's/^/  /' | head -40
-    return 1
-  elif ((${#cands[@]} > 1)); then
-    inst=$(choose "Više installera u $dom – koji pokrećem?" "${cands[@]}") || return 1
-  else
-    inst=${cands[0]}
-  fi
-  dir=$(dirname "$inst"); CY_RUN=$(basename "$inst")
+  # domen = folder u kome je installer (relativno u odnosu na izvor); "." = installer u korenu (npr. CD jednog domena)
+  mapfile -t cands < <(cy_find "$AUTO_DIR" 4)
+  if ((${#cands[@]} == 0)) && [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – CD nije montiran, sadržaj se ne vidi"; return 0; fi
+  ((${#cands[@]})) || { err "U $AUTO_DIR nema Cynet installera"; return 1; }
+  mapfile -t doms < <(for inst in "${cands[@]}"; do rel=$(dirname "${inst#"$AUTO_DIR"/}"); [[ $inst == "$AUTO_DIR/${inst##*/}" ]] && rel="."; echo "$rel"; done | awk '!s[$0]++')
+  if ((${#doms[@]} == 1)); then dom=${doms[0]}; ok "Domen: $dom"
+  else dom=$(choose "Domen (folder u $AUTO_DIR)" "${doms[@]}") || return 1; fi
+  [[ $dom == "." ]] && dir=$AUTO_DIR || dir="$AUTO_DIR/$dom"
+  mapfile -t cands < <(cy_find "$dir" 1)
+  if ((${#cands[@]} > 1)); then inst=$(choose "Više installera u $dom – koji pokrećem?" "${cands[@]}") || return 1
+  else inst=${cands[0]}; fi
+  [[ $dom == "." ]] && dom=$(cdrom_label "$CY_CD_DEV"); dom=${dom:-cdrom}
+  setvar DOMAIN "${dom%%/*}"
+  CY_RUN=$(basename "$inst")
   ok "Installer: $inst"
 
+  # CD je samo za čitanje – installer se pokreće iz kopije na disku (sa CynetEPSArguments.txt tog domena)
+  if [[ $CY_FROM_CD == 1 ]]; then
+    section "Kopiranje sa CD-a"
+    copy="/root/cynet-install/${dom//\//_}"
+    run "mkdir -p $copy" mkdir -p "$copy" || return 1
+    run "Kopiranje $dir → $copy" cp -a "$dir/." "$copy/" || return 1
+    run "chmod +x" chmod -R u+x "$copy" || return 1
+    dir=$copy
+  else
+    run "chmod +x $CY_RUN" chmod +x "$inst"
+  fi
+
   if [[ -z $(getvar NEW_HOSTNAME) ]]; then
-    warn "Hostname još nije promenjen (korak 3) – Cynet će registrovati mašinu kao '$(hostname)'"
+    warn "Hostname još nije promenjen (korak $(step_no step_hostname)) – Cynet će registrovati mašinu kao '$(hostname)'"
     confirm "Nastaviti ipak?" || return 1
   fi
   section "Provera interneta"
   check_internet || confirm "Nema interneta – Cynet treba net. Nastaviti ipak?" || return 1
   section "Instalacija"
-  confirm "Pokrenuti $inst ?" || return 1
-  chmod +x "$inst"
-  ( cd "$dir" && run_tty "Cynet instalacija ($dom)" "./$CY_RUN" ) || return 1
+  confirm "Pokrenuti $dir/$CY_RUN ?" || return 1
+  if [[ $DRY_RUN == 1 ]]; then run_tty "Cynet instalacija ($dom)" "$dir/$CY_RUN"
+  else ( cd "$dir" && run_tty "Cynet instalacija ($dom)" "./$CY_RUN" ) || { cdrom_release; return 1; }; fi
+  cdrom_release
   section "Provera servisa posle instalacije"
   info "Čekam da se cyservice podigne..."; sleep 10
   [[ $DRY_RUN == 1 ]] && return 0
@@ -1638,15 +1772,51 @@ step_cynet() {
   svc_check vmtoolsd
 }
 
+# Novi stalni admin user (za sistem od nule, kad nema usera iz templejta)
+user_create() {
+  local new full p1 p2 keys
+  section "Novi user"
+  new=$(ask_req "Username" "$(getvar NEW_USER)") || return 1
+  [[ $new =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { err "Neispravan username"; return 1; }
+  id "$new" &>/dev/null && { err "User $new već postoji"; return 1; }
+  full=$(ask "Ime i prezime (opciono)" "") || return 1
+  box "Novi user: $new" "Grupa: $ADMIN_GROUP (admin)" "Home: /home/$new" "${full:+Ime: $full}"
+  confirm "Napraviti usera?" || return 1
+  run "useradd $new" useradd -m -s /bin/bash -G "$ADMIN_GROUP" ${full:+-c "$full"} "$new" || return 1
+  section "Lozinka"
+  while true; do
+    p1=$(gum input --password --prompt "› Lozinka: ") || return 1
+    p2=$(gum input --password --prompt "› Ponovi:  ") || return 1
+    [[ -n $p1 && $p1 == "$p2" ]] && break
+    warn "Lozinke se ne poklapaju ili su prazne"
+  done
+  if [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – lozinka nije postavljena"
+  else echo "$new:$p1" | chpasswd && ok "Lozinka postavljena"; fi
+  # SSH ključevi trenutnog usera → novi user (da login ključem radi odmah)
+  keys="/home/${SUDO_USER:-root}/.ssh/authorized_keys"; [[ ${SUDO_USER:-root} == root ]] && keys=/root/.ssh/authorized_keys
+  if [[ -s $keys ]] && confirm "Kopirati SSH ključeve ($keys) novom useru?"; then
+    run "SSH ključevi → $new" install -D -m 600 -o "$new" -g "$new" "$keys" "/home/$new/.ssh/authorized_keys"
+    run "chmod 700 ~/.ssh" chmod 700 "/home/$new/.ssh"
+  fi
+  setvar NEW_USER "$new"
+  [[ $DRY_RUN == 1 ]] || { id "$new"; ok "User $new napravljen ($ADMIN_GROUP)"; }
+}
+
 step_user_rename() {
   local old new full p1 p2 f
   local -a hu
   if id "$OLD_USER_DEFAULT" &>/dev/null; then
     old=$(ask_req "Postojeći user iz templejta" "$OLD_USER_DEFAULT") || return 1
   else
+    # nema usera iz templejta (npr. sistem od nule) – preimenuj nekog postojećeg, napravi novog ili preskoči
     mapfile -t hu < <(awk -F: '$3>=1000 && $3<65534{print $1}' /etc/passwd | grep -vx "${SUDO_USER:-root}")
-    if ((${#hu[@]})); then old=$(choose "Koji user iz templejta se preimenuje?" "${hu[@]}") || return 1
-    else old=$(ask_req "Postojeći user iz templejta" "") || return 1; fi
+    old=$(choose "Nema usera '$OLD_USER_DEFAULT'. Šta radiš?" "${hu[@]/#/Preimenuj: }" \
+          "＋ Napravi novog usera" "Preskoči (useri ostaju kakvi jesu)") || return 1
+    case $old in
+      "Preimenuj: "*) old=${old#Preimenuj: } ;;
+      "＋"*)          user_create; return ;;
+      *)              dim "  preskočeno"; return 0 ;;
+    esac
   fi
   id "$old" &>/dev/null || { err "User $old ne postoji"; return 1; }
   [[ ${SUDO_USER:-} == "$old" ]] && { err "Ulogovan si kao $old – uloguj se kao privremeni admin ($(temp_user)) i pokreni ponovo."; return 1; }
@@ -1666,10 +1836,17 @@ step_user_rename() {
     run "pkill -u $old" pkill -KILL -u "$old"; sleep 2
   fi
   section "Preimenovanje"
+  local old_groups; old_groups=$(id -nG "$old" 2>/dev/null)
   run "usermod -l $new $old"          usermod -l "$new" "$old" || return 1
   run "usermod -d /home/$new -m"      usermod -d "/home/$new" -m "$new" || return 1
   getent group "$old" >/dev/null && run "groupmod -n $new $old" groupmod -n "$new" "$old"
-  [[ -n $full ]] && run "chfn -f" chfn -f "$full" "$new"
+
+  # Admin pravo: grupe se nasleđuju sa preimenovanjem (isti UID), a sudo/wheel se dodaje
+  # i eksplicitno – da novi user sigurno ima admin pravo pre nego što se obriše privremeni admin
+  section "Admin ($ADMIN_GROUP) pravo"
+  dim "  grupe koje $old ima i koje $new nasleđuje: ${old_groups:-?}"
+  run "usermod -aG $ADMIN_GROUP $new" usermod -aG "$ADMIN_GROUP" "$new" || return 1
+  [[ -n $full ]] && run "chfn -f \"$full\" $new" chfn -f "$full" "$new"
 
   section "sudoers"
   # sudoers.d fajlovi koji pominju starog usera
@@ -1694,8 +1871,11 @@ step_user_rename() {
   fi
   section "Rezultat"
   setvar NEW_USER "$new"
-  id "$new"; ls -ld "/home/$new" 2>/dev/null
-  id -nG "$new" | grep -qw "$ADMIN_GROUP" && ok "$new je u $ADMIN_GROUP grupi" || warn "$new NIJE u $ADMIN_GROUP grupi (usermod -aG $ADMIN_GROUP $new)"
+  run "id $new" id "$new"
+  run "ls -la /home" ls -la /home
+  if [[ $DRY_RUN != 1 ]]; then
+    id -nG "$new" | grep -qw "$ADMIN_GROUP" && ok "$new ima admin pravo ($ADMIN_GROUP)" || { err "$new NIJE u $ADMIN_GROUP grupi – privremeni admin se NE SME brisati"; return 1; }
+  fi
 }
 
 step_services() {
@@ -1896,7 +2076,8 @@ confirm_network() {
 
 step_tmpadmin() {
   local tu nu others f
-  tu=$(ask_req "Privremeni user za brisanje" "$(temp_user)") || return 1
+  tu=$(ask "Privremeni user za brisanje (prazno = nema/preskoči)" "$(temp_user)") || return 1
+  [[ -z $tu ]] && { ok "Nema privremenog usera – preskočeno"; return 0; }
   if ! id "$tu" &>/dev/null; then
     ok "User $tu ne postoji"
     [[ -d /home/$tu ]] && confirm "Obrisati zaostali /home/$tu?" && run "rm -rf /home/$tu" rm -rf "/home/$tu"
@@ -2007,8 +2188,9 @@ step_final() {
 status_bar() {
   local ip; ip=$(ip -o -4 addr show scope global | awk '{print $4}' | xargs)
   gum style --border double --border-foreground "$C_MAIN" --padding "0 2" \
-    "$(gum style --bold --foreground "$C_MAIN" "VM PROVISION – $OS_NAME")" \
+    "$(gum style --bold --foreground "$C_MAIN" "VM PROVISION – priprema Linux servera · $OS_NAME")" \
     "host: $(hostname)   user: ${SUDO_USER:-root}   ip: ${ip:-?}   domen: $(getvar DOMAIN)" \
+    "profil: $(profile_name)" \
     "$([[ $DRY_RUN == 1 ]] && echo '*** DRY-RUN – ništa se ne menja ***')"
 }
 
@@ -2176,6 +2358,7 @@ fi
 
 mkdir -p "$STATE_DIR"; touch "$LOG_FILE"; chmod 600 "$LOG_FILE"
 detect_os
+detect_profile
 temp_user >/dev/null
 ensure_gum
 # gum podrazumevano koristi ljubičasto-plavu i roze – sve prebaci na zelenu/crnu
@@ -2187,6 +2370,7 @@ export GUM_CHOOSE_HEADER_FOREGROUND=$C_MAIN GUM_CHOOSE_CURSOR_FOREGROUND=$C_MAIN
        GUM_INPUT_PROMPT_FOREGROUND=$C_MAIN GUM_INPUT_CURSOR_FOREGROUND=$C_MAIN \
        GUM_INPUT_PLACEHOLDER_FOREGROUND=$C_MAIN GUM_INPUT_HEADER_FOREGROUND=$C_MAIN
 
+log "Profil: $SYS_PROFILE | nedostaje: $(sys_missing | paste -sd, -)"
 log "OS: $OS_NAME | familija: $OS_FAMILY | paketi: $PKG | mreža: $NET_BACKEND | ssh: $SSH_SVC | admin grupa: $ADMIN_GROUP"
 if ! os_supported; then
   warn "$OS_NAME nije na listi testiranih (Ubuntu 20/22/24/26, RHEL-familija 8/9/10)"

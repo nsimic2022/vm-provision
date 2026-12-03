@@ -5,6 +5,7 @@
 cmd=$(basename "$0")
 echo "$cmd $*" >> "${MOCK_LOG:-/dev/null}"
 has() { [[ " ${2} " == *" $1 "* ]]; }
+real() { local d; for d in /usr/sbin /usr/bin /sbin /bin; do [[ -x $d/$cmd ]] && exec "$d/$cmd" "$@"; done; exit 127; }
 
 case $cmd in
 # ---------------------------------------------------------------- gum
@@ -37,6 +38,7 @@ gum)
       while (($#)); do case $1 in --header) header=$2; shift 2 ;; --selected) sel=$2; shift 2 ;; --no-limit) shift ;; --height|--cursor) shift 2 ;; *) opts+=("$1"); shift ;; esac; done
       pick=""
       if a=$(answer "$header"); then for o in "${opts[@]}"; do [[ $o =~ $a ]] && { pick=$o; break; }; done; fi
+      if [[ -z $pick && -n $sel && $sel == *,* ]]; then echo "  [gum choose --no-limit] $header => $sel" >&2; tr ',' '\n' <<<"$sel"; exit 0; fi
       [[ -z $pick && -n $sel ]] && pick=$sel
       [[ -z $pick ]] && pick=${opts[0]}
       echo "  [gum choose] $header => $pick" >&2
@@ -67,7 +69,7 @@ dpkg)
 dnf|yum)
   [[ $1 == needs-restarting ]] && exit 0
   exit 0 ;;
-apt-get|apt-config|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
+apt-get|apt-config|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
   exit 0 ;;
 # ---------------------------------------------------------------- systemd
 systemctl)
@@ -121,5 +123,19 @@ ufw)
   [[ ${MOCK_FW:-none} == ufw ]] && { [[ $1 == status ]] && echo "Status: active"; exit 0; }
   [[ $1 == status ]] && echo "Status: inactive"; exit 0 ;;
 getenforce) echo "${MOCK_SELINUX:-Disabled}" ;;
+systemd-detect-virt) echo "${MOCK_VIRT:-vmware}" ;;
+# ---------------------------------------------------------------- CD-ROM (MOCK_CDROM = folder koji glumi montiran ISO)
+lsblk)
+  if [[ "$*" == "-dpno NAME,TYPE" && -n ${MOCK_CDROM:-} ]]; then echo "/dev/sda disk"; echo "/dev/sr0 rom"; exit 0; fi
+  real "$@" ;;
+blkid)
+  if [[ ${*: -1} == /dev/sr0 ]]; then
+    [[ -n ${MOCK_CDROM:-} ]] || exit 2
+    [[ $* == *TYPE* ]] && echo iso9660; [[ $* == *LABEL* ]] && echo CYNET_ISO; exit 0
+  fi
+  real "$@" ;;
+findmnt)
+  if [[ "$*" == *"-S /dev/sr0"* ]]; then [[ -n ${MOCK_CDROM:-} ]] && echo "$MOCK_CDROM"; exit 0; fi
+  real "$@" ;;
 *) exit 0 ;;
 esac
