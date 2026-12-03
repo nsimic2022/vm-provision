@@ -23,9 +23,9 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 ## Sadržaj
 
 1. [Čemu služi skripta](#1-čemu-služi-skripta)
-2. [Šta templejt mora da ima](#2-šta-templejt-mora-da-ima)
-3. [Priprema templejta (radi se jednom)](#3-priprema-templejta-radi-se-jednom)
-4. [Tok rada za novu mašinu](#4-tok-rada-za-novu-mašinu)
+2. [Šta sistem treba da ima](#2-šta-sistem-treba-da-ima)
+3. [Instalacija skripte (templejt ili nov sistem)](#3-instalacija-skripte-templejt-ili-nov-sistem)
+4. [Tok rada](#4-tok-rada)
 5. [Rad sa menijem](#5-rad-sa-menijem)
 6. [Koraci 1–15 detaljno](#6-koraci-115-detaljno)
 7. [Korak 7 – diskovi i storage](#7-korak-7--diskovi-i-storage)
@@ -41,21 +41,22 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 
 ## 1. Čemu služi skripta
 
-Na svakoj mašini kloniranoj iz templejta treba uraditi isti niz poslova: vreme i NTP, novi hostname, novi SSH ključevi, diskovi, Zabbix, Cynet, preimenovanje usera, nova IP adresa i VLAN, brisanje privremenog admina. Skripta vodi kroz te poslove preko menija:
+Svaki nov server, bilo da je kloniran iz templejta ili instaliran od nule, treba da prođe isti niz poslova: vreme i NTP, update, osnovni paketi (open-vm-tools...), novi hostname, novi SSH ključevi, diskovi, Zabbix, Cynet, admin user, nova IP adresa i VLAN, brisanje privremenog admina. Skripta vodi kroz te poslove preko menija:
 
 - koraci idu **redom**, a svaki može da se pokrene i **posebno**
 - svaki korak **pokaže trenutno stanje** i ponudi ga kao podrazumevanu vrednost, pa samo menjaš ono što treba
 - pre svake promene pravi **bekap** i traži **potvrdu**
 - pamti koji su koraci urađeni (oznaka ✓), pa možeš da prekineš i nastaviš kasnije
 - sve komande i njihov izlaz upisuje u **log**
+- sama prepoznaje **distribuciju** (Ubuntu ili RHEL familija) i **profil** (iz templejta ili od nule) i prema tome bira komande
 
 Ništa se ne izvršava samo od sebe. Za svaku izmenu se pita „Da/Ne“.
 
 ---
 
-## 2. Šta templejt treba da ima
+## 2. Šta sistem treba da ima
 
-Za sistem podignut od nule ništa od ovoga nije obavezno: ono što nedostaje skripta ponudi da instalira (koraci 4, 8 i 9).
+Tabela opisuje mašinu **iz templejta**. Za sistem podignut **od nule** dovoljni su podržan OS, user sa sudo/wheel pravom i internet. Ono što nedostaje skripta ponudi da instalira ili napravi: osnovne pakete u koraku 4, Zabbix agent u koraku 8, Cynet (sa CD-ROM-a) u koraku 9 i novog admin usera u koraku 10.
 
 | Šta | Zašto |
 |-----|-------|
@@ -64,7 +65,7 @@ Za sistem podignut od nule ništa od ovoga nije obavezno: ono što nedostaje skr
 | User koji se preimenuje (na Ubuntu `ubuntu`; ako ga nema, skripta ponudi listu usera) | postaje stalni user mašine |
 | Mrežna konfiguracija sa IP adresom, gateway-om i **DNS-om za tu lokaciju** (netplan na Ubuntu, NetworkManager konekcija na RHEL) | skripta čita DNS odatle; ništa nije upisano u skripti |
 | NTP serveri za tu lokaciju (chrony / timesyncd), ako ih koristite | skripta ih čita i nudi kao podrazumevane |
-| Internet sa te IP adrese | za `apt` i Cynet instalaciju |
+| Internet sa te IP adrese | za `apt`/`dnf`, Zabbix repo i Cynet instalaciju |
 | Folder sa Cynet domenima, npr. `/root/auto/<domen>/` – **ili Cynet ISO u CD/DVD drajvu** | u svakom domen folderu `cy_easyinstall`, `CynetEPSArguments.txt`, `cy_uninstall.sh` |
 | `open-vm-tools` | proverava se |
 | `zabbix-agent2` (nije obavezan) | ako ga nema, skripta ga instalira iz zvaničnog Zabbix repozitorijuma |
@@ -82,11 +83,13 @@ Struktura Cynet foldera:
 ```
 Skripta sama pronalazi folder (`/auto`, `/root/auto`, `/opt/auto`, `/srv/auto` ili pretragom po disku). Imena domena čita iz podfoldera, pa se nov domen folder sam pojavi u meniju.
 
+**Cynet ISO** može imati istu strukturu (domen podfolderi) ili samo jedan domen, sa installerom u korenu ISO-a. VM mora imati CD/DVD uređaj (u vCenter-u: *Edit Settings → Add New Device → CD/DVD Drive*, ako ga nema).
+
 ---
 
-## 3. Priprema templejta (radi se jednom)
+## 3. Instalacija skripte (templejt ili nov sistem)
 
-Na templejt mašini, kao root:
+**U templejtu** se radi jednom, pa je svaki klon već ima. **Na sistemu od nule** se radi na samoj mašini, odmah posle instalacije OS-a. Komande su iste, kao root:
 
 ```bash
 apt install -y git        # Ubuntu
@@ -97,7 +100,9 @@ ln -sf /opt/vm-provision/vm-provision.sh /usr/local/sbin/vm-provision
 vm-provision --list        # provera
 ```
 
-Posle ovoga svaki klon ima komandu `vm-provision`.
+Posle ovoga postoji komanda `vm-provision`: na templejtu i na svakom klonu, odnosno na novom sistemu.
+
+Ako `git` nije dostupan (npr. nema još pristupa GitHub-u), dovoljno je prebaciti `vm-provision.sh` i `UPUTSTVO.md` u `/opt/vm-provision/` (scp, USB, ISO) i napraviti isti link. Alat `gum` za meni skripta instalira sama (iz Charm apt ili dnf repozitorijuma).
 
 **Podsetnik pri logovanju (opciono).** Dok mašina nije završena, pri svakom logovanju ispisuje se podsetnik:
 ```bash
@@ -114,7 +119,9 @@ EOF
 
 ---
 
-## 4. Tok rada za novu mašinu
+## 4. Tok rada
+
+### Mašina iz templejta
 
 ```
 vCenter: Clone → CPU / RAM / diskovi (proširi postojeći ili dodaj nov)
@@ -145,6 +152,25 @@ Zašto je baš ovim redom:
 - **Novi user dobija admin pravo (10)** (`sudo` / `wheel`) pre nego što se privremeni admin obriše.
 - **Privremeni admin se briše (14) tek kad se uloguješ kao novi user**, jer user ne može da obriše samog sebe.
 
+### Sistem podignut od nule
+
+```
+Instalacija OS-a (Ubuntu ili RHEL familija) + user sa sudo/wheel pravom
+   │  instaliraj skriptu (poglavlje 3), po potrebi ubaci Cynet ISO u vCenter-u
+   ▼
+sudo vm-provision          → u zaglavlju: „profil: čist sistem (od nule)“
+   │
+Korak 2–3     NTP, update
+Korak 4       osnovni paketi: open-vm-tools, LVM, growpart, chrony... (sve označeno)
+Korak 5–7     hostname, SSH ključevi / machine-id, diskovi
+Korak 8       Zabbix agent2: instalacija iz zvaničnog repoa + Server= ...
+Korak 9       Cynet: izvor CD-ROM / ISO → kopija na disk → instalacija → izbaci CD
+Korak 10      nov user sa admin pravom (ili preskoči, ako je instalacioni user stalni)
+Korak 11–13   update, servisi, mreža (ako IP treba da se promeni)
+Korak 14      privremeni admin – prazan unos = preskoči (ako ga nema)
+Korak 15      završna provera + izveštaj + reboot
+```
+
 ---
 
 ## 5. Rad sa menijem
@@ -164,10 +190,11 @@ sudo vm-provision --list        # lista koraka
 | Enter | izbor / potvrda |
 | ← → | Da / Ne u pitanjima |
 | Esc ili Ctrl+C | odustajanje od trenutnog pitanja (korak se prekida i ne označava se kao urađen) |
-| Space | označavanje više stavki (samo kod „Resetuj status“) |
+| Space | označavanje više stavki („Osnovni paketi“ i „Resetuj status“) |
 
 **Glavni meni**
 
+- U zaglavlju: OS, hostname, user, IP, Cynet domen i **profil** (iz templejta / čist sistem).
 - `✓ 03. ...` – korak je urađen, `○ 04. ...` – nije urađen. Kursor stoji na prvom neurađenom.
 - **▶ Pokreni sve preostale korake redom** – za svaki neurađen korak pita „Pokreni / Preskoči / Stani“.
 - **↺ Resetuj status koraka** – skida ✓ sa koraka koje izabereš (na primer da bi ih ponovio u režimu „Pokreni sve“).
@@ -203,7 +230,7 @@ $ systemctl restart zabbix-agent2           ← tačna komanda koja se izvršava
 ## 6. Koraci 1–15 detaljno
 
 ### 1. Pregled sistema
-Ne menja ništa. Prikazuje prepoznati OS i šta skripta za njega koristi (paketi, mreža, ssh, admin grupa), hostname, CPU i RAM, korisnike, machine-id, SELinux i firewall, mrežu, vreme i NTP, diskove i LVM, netplan fajlove ili NM konekcije i stanje servisa. Korisno je da vidiš stanje pre izmena.
+Ne menja ništa. Prikazuje prepoznati OS, **profil i šta nedostaje** (open-vm-tools, zabbix-agent2, Cynet, user iz templejta), šta skripta za taj OS koristi (paketi, mreža, ssh, admin grupa), hostname, CPU i RAM, korisnike, machine-id, SELinux i firewall, mrežu, vreme i NTP, diskove i LVM, netplan fajlove ili NM konekcije i stanje servisa. Korisno je da vidiš stanje pre izmena.
 
 ### 2. Vreme i NTP
 - prikaže trenutno vreme, zonu, NTP servis i da li je vreme sinhronizovano
@@ -330,7 +357,7 @@ Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže 
 Opisano u [poglavlju 8](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollback).
 
 ### 14. Brisanje privremenog admina
-- **pokreće se kao NOVI user** (ili drugi sudo user), jer user ne može da obriše samog sebe
+- **pokreće se kao NOVI user** (ili drugi user sa sudo/wheel pravom), jer user ne može da obriše samog sebe
 - privremeni admin je user koji je **prvi pokrenuo skriptu** na tom klonu; skripta ga zapamti i ponudi
 - na sistemu od nule privremeni admin nije obavezan: prazan unos preskače korak
 - proveri da postoji drugi user u admin grupi (`sudo` na Ubuntu, `wheel` na RHEL); inače prekida, da ne bi ostao bez pristupa
@@ -340,7 +367,7 @@ Opisano u [poglavlju 8](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollb
 Proverava:
 - hostname i `/etc/hosts`
 - novog usera i da je u admin grupi (`sudo` / `wheel`)
-- da stari i privremeni user više ne postoje
+- da user iz templejta i privremeni admin više ne postoje (privremeni samo ako je zapamćen)
 - fstab (`findmnt --verify`) i da su svi diskovi iz fstab-a montirani
 - default rutu, gateway, DNS i internet
 - da je vreme sinhronizovano (NTP)
@@ -461,6 +488,10 @@ Ako za 10 minuta ne potvrdiš, stara mreža se vraća sama, pa ponovo možeš da
 | `/etc/fstab.bak-<datum-vreme>` | bekap fstab-a pre svake izmene |
 | `/root/vm-provision-report-<host>-<datum>.txt` | završni izveštaj |
 | `/root/.smbcred-<share>` | kredencijali za SMB mount |
+| `/root/cynet-install/<domen>/` | kopija Cynet installera sa CD-ROM-a (odatle se pokreće; uninstaller se traži i ovde) |
+| `/mnt/vmprov-cdrom` | mount point za Cynet ISO (samo za čitanje), ako CD već nije montiran |
+| `/etc/chrony.conf` ili `/etc/chrony/chrony.conf` | NTP serveri u bloku `# >>> vm-provision NTP` |
+| `/etc/systemd/timesyncd.conf.d/50-vm-provision.conf` | NTP serveri za systemd-timesyncd |
 | `/etc/systemd/system/ssh.service.d/10-keep-rundir.conf` | ispravka za `/run/sshd` (samo Ubuntu) |
 | `/etc/cloud/cloud.cfg.d/99-*.cfg` | cloud-init: ne dira hostname ni mrežu |
 
@@ -488,6 +519,12 @@ chmod 600 /etc/netplan/*.yaml && netplan apply
 ls /root/vm-provision-backup/<datum>/networkmanager/
 cp -a /root/vm-provision-backup/<datum>/networkmanager/<ime>.nmconnection /etc/NetworkManager/system-connections/
 nmcli connection reload && nmcli connection up <ime>
+```
+
+**NTP (chrony)** – blok `# >>> vm-provision NTP` obriši, a stare linije `# vm-provision: server ...` odkomentariši; ili vrati fajl iz bekapa:
+```bash
+cp -a /root/vm-provision-backup/<datum>/etc/chrony.conf /etc/chrony.conf      # RHEL
+systemctl restart chronyd
 ```
 
 **Bilo koji drugi fajl** – u bekapu je sačuvana cela putanja:
@@ -554,6 +591,14 @@ U `ServerActive=` je ostala podrazumevana vrednost iz paketa. U koraku 8 izaberi
 **Cynet: „nisam našao installer“**
 Ako nema foldera na disku, ubaci Cynet ISO u vCenter-u (CD/DVD drive → Datastore ISO File → ✓ Connected) i izaberi „Ponovo proveri“. Za folder ili ISO bez installera skripta ispiše sadržaj. Installer mora da se zove `cy_easyinstall` (ili `cy*easyinstall.sh`) i da bude u `<folder>/<domen>/`, najviše 3 nivoa dublje.
 
+**Cynet: CD-ROM se ne vidi**
+- VM nema CD/DVD uređaj: u vCenter-u *Edit Settings → Add New Device → CD/DVD Drive* (za dodavanje uređaja VM obično mora biti ugašena).
+- ISO je izabran, ali nije povezan: u vCenter-u štikliraj **Connected** (i *Connect At Power On*), pa u skripti izaberi „Ponovo proveri“.
+- Ručna provera: `lsblk -o NAME,TYPE,FSTYPE,LABEL | grep rom` i `blkid /dev/sr0`.
+
+**Novi user nema sudo pravo**
+Korak 10 javlja grešku ako novi user posle preimenovanja nije u `sudo`/`wheel` grupi. Ručno: `usermod -aG sudo <user>` (RHEL: `wheel`), pa se odjavi i ponovo uloguj. Dok to nije rešeno, **ne briši privremenog admina**.
+
 **SSH: „REMOTE HOST IDENTIFICATION HAS CHANGED“**
 Očekivano posle koraka 6. Na svom računaru: `ssh-keygen -R <ip-adresa>`.
 
@@ -579,11 +624,13 @@ U meniju „☰ Prikaži log“, ili `less +G /var/log/vm-provision.log`.
 | `AUTO_DIR_CANDIDATES` | `/auto /root/auto /opt/auto /srv/auto` | gde prvo traži |
 | `CYNET_SCRIPT` | `cy_easyinstall` | ime installera |
 | `OLD_USER_DEFAULT` | `ubuntu` | user iz templejta koji se preimenuje (ako ne postoji, skripta ponudi listu) |
-| `TEMP_USER_DEFAULT` | prazno | privremeni admin; prazno znači user koji je prvi pokrenuo skriptu |
+| `TEMP_USER_DEFAULT` | prazno | privremeni admin; prazno znači user koji je prvi pokrenuo skriptu (samo za mašinu iz templejta) |
 | `ZBX_CONF` | `/etc/zabbix/zabbix_agent2.conf` | Zabbix konfiguracija |
 | `ZBX_VERSION_DEFAULT` | `7.4` | Zabbix verzija koja se nudi pri instalaciji agenta (7.4 ili 7.0) |
 | `SERVICES` | `ssh vmtoolsd zabbix-agent2 cyservice` | servisi koji se proveravaju (`ssh` → `sshd` na RHEL-u, automatski) |
 | `NETPLAN_ROLLBACK_SEC_DEFAULT` | `600` | posle koliko sekundi se vraća stara mreža |
+
+`AUTO_DIR` i `OLD_USER_DEFAULT` mogu da se zadaju i pri pokretanju, npr. `sudo AUTO_DIR=/data/cynet vm-provision`. Mount point za Cynet ISO menja se sa `VMPROV_CDROM_MNT`.
 
 Boje: samo zelena (glavna), crvena (greške i upozorenja) i crna, osnovne ANSI boje koje rade i na vCenter konzoli.
 
@@ -595,7 +642,7 @@ Skripta ima automatske testove koji je prolaze **bez prave mašine**, za svih 15
 Ubuntu 20.04/22.04/24.04/26.04, RHEL 8.10/9.6/10.0, Rocky 8/9/10, AlmaLinux 8/9/10 i CentOS Stream 9/10.
 
 ```bash
-bash tests/run-tests.sh               # sve verzije (oko 3 minuta)
+bash tests/run-tests.sh               # sve verzije (nekoliko minuta)
 bash tests/run-tests.sh rocky-9.6     # samo jedna
 KEEP=1 bash tests/run-tests.sh ubuntu-24.04   # sačuvaj izlaz svakog koraka za pregled
 ```
@@ -603,6 +650,7 @@ KEEP=1 bash tests/run-tests.sh ubuntu-24.04   # sačuvaj izlaz svakog koraka za 
 Kako rade:
 - `tests/os-release/` sadrži `/etc/os-release` za svaku verziju
 - `tests/mock/` simulira sistemske komande (`gum`, `nmcli`, `dnf`, `rpm`, `apt-get`, `systemctl`, `timedatectl`, `firewall-cmd`...), a odgovori na pitanja su upisani unapred
+- profil „od nule“ simulira mašinu bez open-vm-tools, zabbix-agent2, Cynet-a i usera iz templejta, sa Cynet ISO-om u CD-ROM-u (proverava se: instalacija osnovnih paketa, Cynet sa CD-a preko kopije na disku, nov user sa `sudo`/`wheel` pravom, preskakanje privremenog admina)
 - svaki korak se izvršava u **dry-run** režimu: ništa se ne menja, a proverava se da je izabrana prava komanda za tu distribuciju (npr. `dnf` umesto `apt`, `nmcli` umesto netplan-a, `sshd` umesto `ssh`, `wheel` umesto `sudo`, tačan Zabbix URL) i da nijedan korak ne pukne niti zaglavi
 
 Testovi **ne zamenjuju** probu na pravom klonu: ne proveravaju stvarno ponašanje vCenter-a, diskova, mreže, Cynet-a i servisa.
