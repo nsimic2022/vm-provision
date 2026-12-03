@@ -1,0 +1,5 @@
+NAME="Ubuntu"
+ID=ubuntu
+ID_LIKE=debian
+PRETTY_NAME="Ubuntu 24.04.3 LTS"
+VERSION_ID="24.04"

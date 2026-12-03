@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  vm-provision.sh — TUI (gum) za pripremu kloniranog Ubuntu templejta (vCenter)
+#  vm-provision.sh — TUI (gum) za pripremu kloniranog Linux templejta (vCenter)
+#  Ubuntu 20.04/22.04/24.04/26.04 · RHEL/Rocky/Alma/CentOS Stream 8/9/10
 #
-#  Pokretanje:   sudo /auto/vm-provision.sh
+#  Pokretanje:   sudo vm-provision
 #  Opcije:       --dry-run      samo prikazuje komande, ništa ne menja
 #                --step N       odmah pokreće korak N
 #                --list         lista koraka
@@ -15,24 +16,26 @@
 set -uo pipefail
 
 # ============================ PODESIVO =======================================
-AUTO_DIR=""                               # folder sa domen podfolderima – prazno = sama traži
+AUTO_DIR="${AUTO_DIR:-}"                  # folder sa domen podfolderima – prazno = sama traži
 AUTO_DIR_CANDIDATES=(/auto /root/auto /opt/auto /srv/auto)
 CYNET_SCRIPT="cy_easyinstall"             # Cynet installer u svakom domen folderu (binarni fajl, bez .sh)
 OLD_USER_DEFAULT="ubuntu"                 # user iz templejta koji se preimenuje
 TEMP_USER_DEFAULT=""                      # privremeni admin; prazno = user koji je pokrenuo pripremu (pamti se)
-# DNS i search domen se NE upisuju ovde – čitaju se iz postojećeg /etc/netplan
-# (svaki templejt/lokacija ima svoj netplan sa svojim DNS-om)
+# DNS, search domen i NTP serveri se NE upisuju ovde – čitaju se sa mašine
+# (netplan / NetworkManager konekcija / chrony – svaki templejt ima svoje za lokaciju)
+ZBX_VERSION_DEFAULT="7.4"                 # Zabbix verzija kad se agent instalira (7.4 ili 7.0)
 ZBX_CONF="/etc/zabbix/zabbix_agent2.conf"
-SERVICES=(ssh vmtoolsd zabbix-agent2 cyservice)
+SERVICES=(ssh vmtoolsd zabbix-agent2 cyservice)   # ssh → sshd na RHEL (automatski)
+NETPLAN_DIR="${VMPROV_NETPLAN_DIR:-/etc/netplan}"
 NETPLAN_ROLLBACK_SEC_DEFAULT=600          # auto-rollback mreže ako se ne potvrdi (sek)
 # =============================================================================
 
-STATE_DIR="/var/lib/vm-provision"
+STATE_DIR="${VMPROV_STATE_DIR:-/var/lib/vm-provision}"
 VARS="$STATE_DIR/vars"
-LOG_FILE="/var/log/vm-provision.log"
-BACKUP_ROOT="/root/vm-provision-backup"
+LOG_FILE="${VMPROV_LOG_FILE:-/var/log/vm-provision.log}"
+BACKUP_ROOT="${VMPROV_BACKUP_ROOT:-/root/vm-provision-backup}"
 BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
-ROLLBACK_UNIT="vmprov-netplan-rollback"
+ROLLBACK_UNIT="vmprov-net-rollback"
 DRY_RUN="${DRY_RUN:-0}"
 PART=""   # globalna promenljiva: poslednja napravljena particija
 
@@ -43,17 +46,18 @@ PART=""   # globalna promenljiva: poslednja napravljena particija
 C_MAIN=2; C_WARN=9; C_ERR=1; C_BLACK=0
 
 STEPS=(
-  "step_info|Pregled sistema (stanje pre izmena)"
-  "step_update_start|Update sistema – početni (apt update/upgrade/autoremove)"
+  "step_info|Pregled sistema (OS, mreža, diskovi, servisi)"
+  "step_ntp|Vreme i NTP (zona, NTP serveri, sinhronizacija)"
+  "step_update_start|Update sistema – početni (apt / dnf)"
   "step_hostname|Promena hostname-a (+ /etc/hosts, cloud-init)"
   "step_identity|Identitet klona: nove SSH host ključeve + machine-id"
   "step_disks|Diskovi i storage (meni: proširenje, novi disk/LVM, label, fstab, share)"
-  "step_zabbix|Zabbix agent2 – Server= (passive) / ServerActive= (active) + restart"
+  "step_zabbix|Zabbix agent2 – instalacija ako ga nema + Server= / ServerActive= / Hostname="
   "step_cynet|Cynet: instalacija / deinstalacija (izbor domena iz podfoldera)"
-  "step_user_rename|Preimenovanje usera ubuntu → novi user"
+  "step_user_rename|Preimenovanje usera iz templejta → novi user"
   "step_update_end|Update sistema – završni"
-  "step_services|Provera servisa (ssh, vmtoolsd, zabbix-agent2, cyservice)"
-  "step_netplan|Netplan: bekap + nova IP/VLAN konfiguracija + apply"
+  "step_services|Provera servisa (ssh/sshd, vmtoolsd, zabbix-agent2, cyservice)"
+  "step_network|Mreža: bekap + nova IP/VLAN (netplan ili NetworkManager) + apply"
   "step_tmpadmin|Brisanje privremenog admin usera i njegovog home foldera"
   "step_final|Završna provera + izveštaj"
 )
@@ -125,8 +129,8 @@ run_tty() {
 
 backup_file() {
   [[ -e $1 ]] || return 0
-  mkdir -p "$BACKUP_DIR"
-  cp -a --parents "$1" "$BACKUP_DIR/" && dim "  bekap: $BACKUP_DIR$1"
+  mkdir -p "$BACKUP_DIR$(dirname "$1")"
+  cp -a "$1" "$BACKUP_DIR$1" && dim "  bekap: $BACKUP_DIR$1"
   log "BACKUP $1 -> $BACKUP_DIR$1"
 }
 
@@ -146,14 +150,10 @@ temp_user() {
   echo "$t"
 }
 step_no() { local i; for i in "${!STEPS[@]}"; do [[ ${STEPS[$i]%%|*} == "$1" ]] && { echo $((i+1)); return; }; done; }
-mark_done()  { mkdir -p "$STATE_DIR"; date '+%F %T' > "$STATE_DIR/step$1.done"; }
-is_done()    { [[ -f $STATE_DIR/step$1.done ]]; }
+step_fn()     { echo "${STEPS[$(( $1 - 1 ))]%%|*}"; }        # broj → ime funkcije
+mark_done()  { mkdir -p "$STATE_DIR"; date '+%F %T' > "$STATE_DIR/$(step_fn "$1").done"; }
+is_done()    { [[ -f $STATE_DIR/$(step_fn "$1").done ]]; }
 
-ensure_pkg() {  # ensure_pkg komanda paket
-  command -v "$1" >/dev/null && return 0
-  warn "Nedostaje '$1' – instaliram paket $2"
-  run "apt install $2" apt-get install -y "$2"
-}
 
 valid_ip() {
   local ip=$1 o
@@ -175,13 +175,22 @@ mask2cidr() {
 
 # ---- Provera interneta: gleda ISTO što koristi apt (mirror iz sources + apt proxy) ----
 # Bez curl-a: DNS preko getent, veza preko bash /dev/tcp.
-apt_proxy() {
+apt_proxy() {  # proxy za apt ili dnf/yum
   local p
-  p=$(apt-config dump 2>/dev/null | sed -nE 's/^Acquire::(http|https)::Proxy "([^"]+)";/\2/p' | grep -vi '^DIRECT$' | head -1)
+  if [[ $OS_FAMILY == rhel ]]; then
+    p=$(sed -nE 's/^[[:space:]]*proxy[[:space:]]*=[[:space:]]*(.+)$/\1/p' /etc/dnf/dnf.conf /etc/yum.conf 2>/dev/null | grep -vi '^_none_$' | head -1)
+  else
+    p=$(apt-config dump 2>/dev/null | sed -nE 's/^Acquire::(http|https)::Proxy "([^"]+)";/\2/p' | grep -vi '^DIRECT$' | head -1)
+  fi
   echo "${p:-${https_proxy:-${http_proxy:-}}}"
 }
-apt_urls() {  # scheme://host[:port] iz apt izvora (stari i deb822 format)
-  grep -rhoE 'https?://[^/ "]+' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | sort -u | head -5
+apt_urls() {  # scheme://host[:port] iz izvora paketa (apt sources / yum.repos.d)
+  if [[ $OS_FAMILY == rhel ]]; then
+    grep -hE '^[[:space:]]*(baseurl|mirrorlist|metalink)[[:space:]]*=' /etc/yum.repos.d/*.repo 2>/dev/null \
+      | grep -oE 'https?://[^/ "$]+' | sort -u | head -5
+  else
+    grep -rhoE 'https?://[^/ "]+' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | sort -u | head -5
+  fi
 }
 tcp_ok() { timeout 5 bash -c "</dev/tcp/$1/$2" 2>/dev/null; }
 url_hostport() {  # http://host:port → "host port"
@@ -213,14 +222,14 @@ check_internet() {
     fi
   done
   ((any_net)) && return 0
-  if ((any_dns)); then err "DNS radi, ali nema veze ka apt izvorima (firewall / gateway?)"
-  else err "DNS ne razrešava apt izvore (proveri: resolvectl status)"; fi
+  if ((any_dns)); then err "DNS radi, ali nema veze ka izvorima paketa (firewall / gateway?)"
+  else err "DNS ne razrešava izvore paketa (proveri DNS: cat /etc/resolv.conf)"; fi
   return 1
 }
 
 svc_ok() {
   systemctl is-active --quiet "$1" && return 0
-  [[ $1 == ssh ]] && systemctl is-active --quiet ssh.socket && return 0
+  [[ $1 == ssh ]] && systemctl is-active --quiet ssh.socket && return 0   # Ubuntu 22.04+
   return 1
 }
 svc_exists() { systemctl cat "$1" &>/dev/null; }
@@ -242,7 +251,7 @@ svc_check() {
   case $s in
     vmtoolsd|open-vm-tools)
       command -v vmware-toolbox-cmd >/dev/null && dim "  VMware Tools verzija: $(vmware-toolbox-cmd -v 2>/dev/null)"
-      dim "  paket open-vm-tools: $(dpkg-query -W -f='${Version}' open-vm-tools 2>/dev/null || echo 'nije instaliran')"
+      dim "  paket open-vm-tools: $(pkg_version open-vm-tools || echo 'nije instaliran')"
       ;;
     cyservice)
       dim "  procesi: $(pgrep -u root -f -l 'cy' 2>/dev/null | grep -vi 'cron' | awk '{print $2}' | sort -u | xargs)"
@@ -250,35 +259,536 @@ svc_check() {
       [[ $(systemctl show -p NRestarts --value cyservice) =~ ^[1-9] ]] && warn "  cyservice se restartuje – proveri: journalctl -u cyservice"
       ;;
     zabbix-agent2)
-      dim "  verzija: $(dpkg-query -W -f='${Version}' zabbix-agent2 2>/dev/null)"
+      dim "  verzija: $(pkg_version zabbix-agent2)"
       ;;
-    ssh)
+    ssh|sshd)
       systemctl is-active --quiet ssh.socket && dim "  ssh.socket aktivan (socket activation)"
       ;;
   esac
   return $rc
 }
 
+# ============================ OS / DISTRIBUCIJA ===============================
+# Podržano: Ubuntu 20.04 / 22.04 / 24.04 / 26.04
+#           RHEL 8 / 9 / 10 i kompatibilni (Rocky, AlmaLinux, CentOS Stream, Oracle Linux)
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"   # menja se samo u testovima
+OS_ID=""; OS_VER=""; OS_MAJOR=""; OS_NAME=""; OS_FAMILY=""
+PKG=""; SSH_SVC=""; ADMIN_GROUP=""; NET_BACKEND=""
+
+detect_os() {
+  local ID="" VERSION_ID="" ID_LIKE="" PRETTY_NAME="" i
+  # shellcheck disable=SC1090
+  [[ -r $OS_RELEASE_FILE ]] && . "$OS_RELEASE_FILE"
+  OS_ID=${ID,,}; OS_VER=$VERSION_ID; OS_MAJOR=${VERSION_ID%%.*}
+  OS_NAME=${PRETTY_NAME:-$ID $VERSION_ID}
+  case " $OS_ID ${ID_LIKE,,} " in
+    *" ubuntu "*|*" debian "*)                                   OS_FAMILY=debian ;;
+    *" rhel "*|*" centos "*|*" fedora "*|*" rocky "*|*" almalinux "*) OS_FAMILY=rhel ;;
+    *)                                                          OS_FAMILY=unknown ;;
+  esac
+  if [[ $OS_FAMILY == rhel ]]; then
+    PKG=dnf; command -v dnf >/dev/null 2>&1 || PKG=yum
+    SSH_SVC=sshd; ADMIN_GROUP=wheel
+  else
+    PKG=apt; SSH_SVC=ssh; ADMIN_GROUP=sudo
+  fi
+  if [[ -n ${NET_BACKEND_OVERRIDE:-} ]]; then NET_BACKEND=$NET_BACKEND_OVERRIDE
+  elif [[ $OS_FAMILY == debian ]] && command -v netplan >/dev/null 2>&1; then NET_BACKEND=netplan
+  elif command -v nmcli >/dev/null 2>&1; then NET_BACKEND="nm"
+  else NET_BACKEND=none; fi
+  for i in "${!SERVICES[@]}"; do
+    [[ ${SERVICES[$i]} == ssh || ${SERVICES[$i]} == sshd ]] && SERVICES[i]=$SSH_SVC
+  done
+  return 0
+}
+
+os_supported() {
+  case $OS_FAMILY:$OS_ID:$OS_MAJOR in
+    debian:ubuntu:20|debian:ubuntu:22|debian:ubuntu:24|debian:ubuntu:26) return 0 ;;
+    rhel:*:8|rhel:*:9|rhel:*:10) return 0 ;;
+  esac
+  return 1
+}
+
+# ---- paketi (apt / dnf) ----
+pkg_name() {  # logičko ime → ime paketa za ovu distribuciju
+  case $OS_FAMILY:$1 in
+    debian:growpart)   echo cloud-guest-utils ;;
+    rhel:growpart)     echo cloud-utils-growpart ;;
+    debian:nfs-client) echo nfs-common ;;
+    rhel:nfs-client)   echo nfs-utils ;;
+    debian:nfs-server) echo nfs-kernel-server ;;
+    rhel:nfs-server)   echo nfs-utils ;;
+    *:xfs)             echo xfsprogs ;;
+    *:cifs)            echo cifs-utils ;;
+    *:semanage)        echo policycoreutils-python-utils ;;
+    *)                 echo "$1" ;;
+  esac
+}
+pkg_install() {
+  if [[ $OS_FAMILY == debian ]]; then run "apt install $*" env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+  else run "$PKG install $*" "$PKG" -y install "$@"; fi
+}
+pkg_purge() {
+  if [[ $OS_FAMILY == debian ]]; then run "apt purge $*" apt-get -y purge "$@"
+  else run "$PKG remove $*" "$PKG" -y remove "$@"; fi
+}
+pkg_installed() {
+  if [[ $OS_FAMILY == debian ]]; then dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
+  else rpm -q "$1" &>/dev/null; fi
+}
+pkg_version() {
+  if [[ $OS_FAMILY == debian ]]; then dpkg-query -W -f='${Version}' "$1" 2>/dev/null
+  else rpm -q --qf '%{VERSION}-%{RELEASE}' "$1" 2>/dev/null; fi
+}
+pkg_find() {  # instalirani paketi čije ime sadrži regex (mala slova)
+  if [[ $OS_FAMILY == debian ]]; then dpkg -l 2>/dev/null | awk -v r="$1" '$1 ~ /^ii/ && tolower($2) ~ r {print $2}' | xargs
+  else rpm -qa --qf '%{NAME}\n' 2>/dev/null | awk -v r="$1" 'tolower($0) ~ r' | sort -u | xargs; fi
+}
+ensure_pkg() {  # ensure_pkg komanda logičko-ime-paketa
+  command -v "$1" >/dev/null && return 0
+  warn "Nedostaje '$1' – instaliram paket $(pkg_name "$2")"
+  pkg_install "$(pkg_name "$2")"
+}
+
+pkg_update_all() {
+  section "Provera interneta"
+  check_internet || confirm "Nema interneta. Nastaviti ipak?" || return 1
+  if [[ $OS_FAMILY == debian ]]; then
+    section "Priprema (sshd folder, dpkg)"
+    export DEBIAN_FRONTEND=noninteractive
+    ensure_sshd_rundir
+    fix_dpkg
+    section "APT update / upgrade / autoremove"
+    run "apt update"     apt-get update || return 1
+    run "apt upgrade"    apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade || return 1
+    ensure_sshd_rundir
+    fix_dpkg
+    run "apt autoremove" apt-get -y autoremove --purge
+  else
+    section "${PKG^^} makecache / upgrade / autoremove"
+    run "$PKG makecache"  "$PKG" -y makecache || return 1
+    run "$PKG upgrade"    "$PKG" -y upgrade || return 1
+    run "$PKG autoremove" "$PKG" -y autoremove
+  fi
+  pkg_installed zabbix-agent2 && ok "zabbix-agent2 verzija: $(pkg_version zabbix-agent2)"
+  reboot_required && warn "Sistem traži reboot"
+  return 0
+}
+no_reboot_required() { ! reboot_required; }
+reboot_required() {
+  if [[ $OS_FAMILY == debian ]]; then [[ -f /var/run/reboot-required ]]
+  else
+    # needs-restarting -r: 1 = treba reboot, 0 = ne treba
+    "$PKG" needs-restarting --help &>/dev/null || return 1
+    ! "$PKG" needs-restarting -r &>/dev/null
+  fi
+}
+
+# ---- firewall (ufw / firewalld) ----
+fw_type() {
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state &>/dev/null; then echo firewalld
+  elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then echo ufw
+  else echo none; fi
+}
+fw_port_open() {  # fw_port_open 10050/tcp
+  case $(fw_type) in
+    firewalld) firewall-cmd --query-port="$1" &>/dev/null ;;
+    ufw)       ufw status 2>/dev/null | grep -qE "^${1%/*}(/${1#*/})?[[:space:]].*ALLOW" ;;
+    *)         return 0 ;;
+  esac
+}
+fw_allow_port() {  # fw_allow_port 10050/tcp "opis"
+  case $(fw_type) in
+    firewalld) run "firewalld: otvori $1 ($2)" firewall-cmd --permanent --add-port="$1" && run "firewall-cmd --reload" firewall-cmd --reload ;;
+    ufw)       run "ufw: otvori $1 ($2)" ufw allow "$1" ;;
+    *)         dim "  Firewall nije aktivan – ništa za otvaranje" ;;
+  esac
+}
+fw_allow_service() {  # fw_allow_service samba|nfs [izvor-mreža]
+  case $(fw_type) in
+    firewalld)
+      if [[ $1 == nfs ]]; then
+        for s in nfs mountd rpc-bind; do run "firewalld: $s" firewall-cmd --permanent --add-service="$s"; done
+      else run "firewalld: $1" firewall-cmd --permanent --add-service="$1"; fi
+      run "firewall-cmd --reload" firewall-cmd --reload ;;
+    ufw)
+      if [[ $1 == nfs ]]; then run "ufw: NFS" ufw allow from "${2:-any}" to any port nfs
+      else run "ufw: Samba" ufw allow samba; fi ;;
+  esac
+}
+
+# ---- SELinux ----
+selinux_enforcing() { command -v getenforce >/dev/null && [[ $(getenforce 2>/dev/null) == Enforcing ]]; }
+selinux_label_samba() {  # trajni samba_share_t kontekst za folder
+  selinux_enforcing || return 0
+  if command -v semanage >/dev/null || ensure_pkg semanage semanage; then
+    run "SELinux: samba_share_t za $1" semanage fcontext -a -t samba_share_t "$1(/.*)?"
+    run "restorecon $1" restorecon -R "$1"
+  else
+    run "SELinux: chcon samba_share_t (privremeno)" chcon -R -t samba_share_t "$1"
+  fi
+}
+
+# ============================ NTP / VREME ======================================
+ntp_backend() {
+  if systemctl cat chronyd &>/dev/null || systemctl cat chrony &>/dev/null; then echo chrony
+  elif systemctl cat systemd-timesyncd &>/dev/null; then echo timesyncd
+  else echo none; fi
+}
+chrony_svc()  { systemctl cat chronyd &>/dev/null && echo chronyd || echo chrony; }
+chrony_conf() {
+  local f
+  for f in /etc/chrony.conf /etc/chrony/chrony.conf; do [[ -f $f ]] && { echo "$f"; return; }; done
+  [[ $OS_FAMILY == rhel ]] && echo /etc/chrony.conf || echo /etc/chrony/chrony.conf
+}
+# fajlovi u kojima chrony može imati server/pool linije (Ubuntu 24.04+: sources.d)
+chrony_src_files() { chrony_conf; ls /etc/chrony/sources.d/*.sources /etc/chrony.d/*.conf 2>/dev/null; }
+ntp_servers() {  # trenutni NTP serveri, razdvojeni zarezom
+  local f
+  case $(ntp_backend) in
+    chrony)
+      for f in $(chrony_src_files); do
+        [[ -f $f ]] && awk '$1=="server"||$1=="pool"{print $2}' "$f"
+      done | awk '!s[$0]++' | paste -sd, - | sed 's/,/, /g' ;;
+    timesyncd)
+      cat /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf 2>/dev/null \
+        | sed -n 's/^NTP=//p' | tail -1 | xargs | sed 's/ /, /g' ;;
+  esac
+}
+ntp_synced() { [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; }
+valid_host() { valid_ip "$1" || [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; }
+
+step_ntp() {
+  local be tz cur_tz servers cur_srv svc conf f i
+  local -a srv_arr
+  section "Trenutno vreme"
+  timedatectl 2>/dev/null
+  be=$(ntp_backend); cur_srv=$(ntp_servers)
+  box "NTP servis:  $be" "NTP serveri: ${cur_srv:-(nisu podešeni / podrazumevani)}" \
+      "Sinhronizovano: $(ntp_synced && echo da || echo NE)"
+
+  section "Vremenska zona"
+  cur_tz=$(timedatectl show -p Timezone --value 2>/dev/null)
+  tz=$(ask_req "Vremenska zona – Enter = zadrži" "${cur_tz:-Europe/Belgrade}") || return 1
+  if [[ $tz != "$cur_tz" ]]; then
+    timedatectl list-timezones 2>/dev/null | grep -qx "$tz" || { err "Nepoznata zona: $tz (primer: Europe/Belgrade)"; return 1; }
+    run "timedatectl set-timezone $tz" timedatectl set-timezone "$tz" || return 1
+  else dim "  zona bez izmene"; fi
+
+  section "NTP servis"
+  if [[ $be == none ]]; then
+    warn "Nema NTP servisa (chrony / systemd-timesyncd)"
+    confirm "Instalirati chrony?" || return 1
+    pkg_install chrony || return 1
+    [[ $DRY_RUN == 1 ]] || be=chrony
+  fi
+  [[ $be == none ]] && be=chrony
+  ok "Koristi se: $be"
+
+  section "NTP serveri"
+  servers=$(ask_req "NTP serveri (zarezom) – Enter = zadrži iz templejta" "$cur_srv" "npr. ntp1.domen.local, 10.0.0.1") || return 1
+  read -ra srv_arr <<<"$(tr ',;' '  ' <<<"$servers")"
+  for i in "${srv_arr[@]}"; do valid_host "$i" || { err "Neispravan NTP server: $i"; return 1; }; done
+
+  if [[ $(tr -d ' ' <<<"$servers") != $(tr -d ' ' <<<"$cur_srv") ]]; then
+    section "Upis NTP konfiguracije"
+    if [[ $be == chrony ]]; then
+      conf=$(chrony_conf)
+      for f in $(chrony_src_files); do
+        [[ -f $f ]] || continue
+        backup_file "$f"
+        run_sh "Zakomentariši stare server/pool linije ($f)" \
+          "sed -i -E '/^# >>> vm-provision NTP/,/^# <<< vm-provision NTP/d; s/^([[:space:]]*(server|pool)[[:space:]])/# vm-provision: \\1/' '$f'"
+      done
+      run_sh "Novi NTP serveri u $conf" \
+        "{ echo '# >>> vm-provision NTP'; for s in ${srv_arr[*]}; do echo \"server \$s iburst\"; done; echo '# <<< vm-provision NTP'; } >> '$conf'"
+      svc=$(chrony_svc)
+    else
+      run_sh "systemd-timesyncd: NTP=${srv_arr[*]}" \
+        "mkdir -p /etc/systemd/timesyncd.conf.d && printf '[Time]\nNTP=%s\n' '${srv_arr[*]}' > /etc/systemd/timesyncd.conf.d/50-vm-provision.conf"
+      svc=systemd-timesyncd
+    fi
+  else
+    dim "  NTP serveri bez izmene"
+    [[ $be == chrony ]] && svc=$(chrony_svc) || svc=systemd-timesyncd
+  fi
+
+  section "Pokretanje i sinhronizacija"
+  run "Uključi NTP (timedatectl set-ntp true)" timedatectl set-ntp true
+  run "enable --now $svc" systemctl enable --now "$svc"
+  run "Restart $svc" systemctl restart "$svc" || return 1
+  [[ $DRY_RUN == 1 ]] && return 0
+  info "Čekam sinhronizaciju (do 60 s)..."
+  [[ $be == chrony ]] && chronyc -a makestep &>/dev/null
+  for i in $(seq 1 30); do ntp_synced && break; sleep 2; done
+  if [[ $be == chrony ]]; then chronyc -n sources 2>/dev/null; chronyc tracking 2>/dev/null | grep -E 'Reference|System time|Leap'
+  else timedatectl timesync-status 2>/dev/null | head -12; fi
+  if ntp_synced; then ok "Vreme je sinhronizovano ($(date '+%F %T %Z'))"
+  else warn "Još nije sinhronizovano – proveri da li su NTP serveri dostupni (UDP 123)"; fi
+  setvar NTP_SERVERS "$servers"
+  return 0
+}
+
+# ============================ ZABBIX – INSTALACIJA =============================
+ZBX_VERSIONS=("7.4" "7.0 (LTS)")
+zbx_repo_url() {  # zbx_repo_url 7.4|7.0 → URL zabbix-release paketa za ovaj OS
+  local v=$1 base dist
+  if [[ $v == 7.0 ]]; then base="https://repo.zabbix.com/zabbix/$v"; else base="https://repo.zabbix.com/zabbix/$v/release"; fi
+  if [[ $OS_FAMILY == debian ]]; then
+    echo "$base/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_${v}+ubuntu${OS_VER}_all.deb"
+  else
+    case $OS_ID in
+      rocky) dist=rocky ;; almalinux) dist=alma ;; centos) dist=centos ;; ol) dist=oracle ;; *) dist=rhel ;;
+    esac
+    if [[ $v == 7.0 ]]; then
+      echo "$base/$dist/$OS_MAJOR/$(uname -m)/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
+    else
+      echo "$base/$dist/$OS_MAJOR/noarch/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
+    fi
+  fi
+}
+
+zbx_install() {
+  local src v url tmp
+  section "Instalacija zabbix-agent2"
+  src=$(choose "zabbix-agent2 nije instaliran. Odakle?" \
+      "Zvanični Zabbix repozitorijum (preporučeno)" \
+      "Repozitorijum distribucije (često starija verzija)" \
+      "Ne instaliraj") || return 1
+  [[ $src == Ne* ]] && return 1
+  check_internet || confirm "Nema interneta. Nastaviti ipak?" || return 1
+  if [[ $src == Zvanični* ]]; then
+    v=$(gum choose --header "Zabbix verzija (ista kao server/proxy ili starija)" --selected "$ZBX_VERSION_DEFAULT" "${ZBX_VERSIONS[@]}") || return 1
+    v=${v%% *}
+    url=$(zbx_repo_url "$v")
+    box "Zabbix $v za $OS_NAME" "$url"
+    if [[ $OS_FAMILY == debian ]]; then
+      ensure_pkg curl curl || return 1
+      tmp=$(mktemp --suffix=.deb)
+      run "Preuzimanje zabbix-release" curl -fsSL -o "$tmp" "$url" || { err "Nema paketa za ovu verziju Ubuntu-a na repo.zabbix.com"; rm -f "$tmp"; return 1; }
+      run "dpkg -i zabbix-release" dpkg -i "$tmp" || return 1
+      rm -f "$tmp"
+      run "apt update" apt-get update || return 1
+    else
+      # EPEL ima svoje zabbix pakete – moraju biti isključeni da ne bi bilo mešanja
+      if [[ -f /etc/yum.repos.d/epel.repo ]] && ! grep -q '^excludepkgs=.*zabbix' /etc/yum.repos.d/epel.repo; then
+        backup_file /etc/yum.repos.d/epel.repo
+        run_sh "EPEL: isključi zabbix pakete" "sed -i '/^\[epel\]/a excludepkgs=zabbix*' /etc/yum.repos.d/epel.repo"
+      fi
+      run "Instalacija zabbix-release" "$PKG" -y install "$url" || { err "Nema paketa za $OS_ID $OS_MAJOR na repo.zabbix.com"; return 1; }
+      run "$PKG clean all" "$PKG" clean all
+    fi
+  fi
+  pkg_install zabbix-agent2 || return 1
+  run "enable --now zabbix-agent2" systemctl enable --now zabbix-agent2
+  ok "zabbix-agent2 $(pkg_version zabbix-agent2) instaliran"
+}
+
+# Passive checks: server se javlja agentu na 10050 – port mora biti otvoren
+zbx_firewall() {
+  [[ $(fw_type) == none ]] && return 0
+  if fw_port_open 10050/tcp; then ok "Firewall ($(fw_type)): 10050/tcp je otvoren"
+  else
+    warn "Firewall ($(fw_type)) ne propušta 10050/tcp – passive checks neće raditi"
+    confirm "Otvoriti 10050/tcp?" && fw_allow_port 10050/tcp "Zabbix passive checks"
+  fi
+}
+
+# ============================ MREŽA – zajedničko ===============================
+NET_ROLLBACK="$STATE_DIR/net-rollback.sh"
+NET_IP=""; NET_GW=""; NET_DNS=(); NET_SEARCH=()
+
+# net_ask trenutna-ip trenutni-gw dns-iz-templejta search-iz-templejta
+net_ask() {
+  local ip mask pfx gw dns search d
+  section "Nova mrežna podešavanja"
+  ip=$(ask_req "IP (CIDR '10.0.0.5/24' ili 'IP MASKA')" "$(getvar NEW_IP)" "trenutno: $1") || return 1
+  if [[ $ip == *" "* ]]; then
+    read -r ip mask <<<"$ip"
+    pfx=$(mask2cidr "$mask") || { err "Neispravna maska $mask"; return 1; }
+    ip="$ip/$pfx"; info "→ $ip"
+  fi
+  [[ $ip == */* ]] || { err "Fali prefiks (/24...)"; return 1; }
+  valid_ip "${ip%/*}" && [[ ${ip#*/} =~ ^[0-9]+$ ]] && ((${ip#*/} <= 32)) || { err "Neispravna IP adresa"; return 1; }
+  gw=$(ask_req "Gateway" "$(getvar NEW_GW)" "trenutno: $2") || return 1
+  valid_ip "$gw" || { err "Neispravan gateway"; return 1; }
+  dns=$(ask_req "DNS (zarezom) – Enter = zadrži iz templejta" "$3" "npr. 10.0.0.53, 10.0.0.54") || return 1
+  read -ra NET_DNS <<<"$(tr ',;' '  ' <<<"$dns")"
+  for d in "${NET_DNS[@]}"; do valid_ip "$d" || { err "Neispravan DNS: $d"; return 1; }; done
+  search=$(ask "Search domen(i), opciono – Enter = zadrži" "$4") || return 1
+  read -ra NET_SEARCH <<<"$(tr ',;' '  ' <<<"$search")"
+  NET_IP=$ip; NET_GW=$gw
+}
+
+# net_apply iface "telo rollback skripte (sh)" komanda-za-primenu...
+net_apply() {
+  local iface=$1 rb=$2 mode secs ip=$NET_IP gw=$NET_GW; shift 2
+  section "Primena"
+  mode=$(choose "Kako primeniti?" \
+    "Apply sa AUTO-ROLLBACK-om (preporučeno preko SSH)" \
+    "Apply odmah, bez rollback-a (vCenter konzola)" \
+    "Ne primenjuj sada (važi posle reboot-a)") || return 1
+  case $mode in
+    *ROLLBACK*)
+      secs=$(ask_req "Rollback za koliko sekundi ako ne potvrdiš" "$NETPLAN_ROLLBACK_SEC_DEFAULT") || return 1
+      if [[ $DRY_RUN == 1 ]]; then
+        warn "DRY-RUN – rollback (${secs}s) i primena nisu pokrenuti"; dim "  rollback:"; echo "$rb" | sed 's/^/    /'
+        dim "  primena: $*"; return 0
+      fi
+      mkdir -p "${NET_ROLLBACK%/*}"
+      { echo '#!/bin/sh'; echo "$rb"
+        echo "echo \"[\$(date '+%F %T')] MREŽNI ROLLBACK izvršen\" >> \"$LOG_FILE\""; } > "$NET_ROLLBACK"
+      chmod +x "$NET_ROLLBACK"
+      systemctl stop "$ROLLBACK_UNIT.timer" &>/dev/null; systemctl reset-failed "$ROLLBACK_UNIT" &>/dev/null
+      run "Rollback zakazan za ${secs}s" systemd-run --unit="$ROLLBACK_UNIT" --on-active="${secs}s" "$NET_ROLLBACK" || return 1
+      gum style --border thick --border-foreground "$C_WARN" --padding "1 2" \
+        "SSH veza na staroj IP će sada verovatno pući." \
+        "1. U vCenter-u prebaci mrežni adapter na novi VLAN / Port Group" \
+        "2. Poveži se na novu IP: ssh <user>@${ip%/*}" \
+        "3. Pokreni ponovo: sudo vm-provision  →  potvrdi novu mrežu" \
+        "Ako ne potvrdiš za ${secs}s, stara mreža se vraća automatski."
+      confirm "Primeniti sada?" || { systemctl stop "$ROLLBACK_UNIT.timer"; return 1; }
+      systemctl reset-failed vmprov-net-apply &>/dev/null
+      systemd-run --unit=vmprov-net-apply --collect "$@"
+      sleep 4
+      ip -br a show "$iface"; ip route show default
+      if ping -c2 -W2 "$gw" &>/dev/null; then ok "Gateway $gw odgovara"; else warn "Gateway $gw ne odgovara (VLAN u vCenter-u?)"; fi
+      confirm_network
+      ;;
+    *bez*)
+      confirm "Primeniti odmah (bez rollback-a)?" || return 1
+      run "Primena: $*" "$@" || return 1
+      [[ $DRY_RUN == 1 ]] && return 0
+      sleep 3; ip -br a show "$iface"; ip route show default
+      ping -c2 -W2 "$gw" &>/dev/null && ok "Gateway $gw odgovara" || warn "Gateway $gw ne odgovara (VLAN u vCenter-u?)"
+      ;;
+    *) ok "Konfiguracija snimljena – primeniće se pri sledećem boot-u" ;;
+  esac
+  return 0
+}
+
+cloudinit_disable_net() {
+  [[ -d /etc/cloud/cloud.cfg.d ]] || return 0
+  run_sh "cloud-init: ne dira mrežu" "echo 'network: {config: disabled}' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg"
+}
+
+step_network() {
+  case $NET_BACKEND in
+    netplan) step_netplan ;;
+    nm)      step_nm ;;
+    *)       err "Ne prepoznajem upravljanje mrežom (nema netplan ni nmcli)"; return 1 ;;
+  esac
+}
+
+# ============================ MREŽA – NetworkManager (RHEL) ====================
+nm_get() { nmcli -g "$2" connection show "$1" 2>/dev/null; }
+
+step_nm() {
+  local ifaces iface def_if con uuid cur_method cur_addrs cur_ip cur_gw cur_dns cur_search dns_src file nb rb
+  local raw_gw raw_dns raw_search
+  local -a cons
+  mapfile -t ifaces < <(ip -o link show | awk -F': ' '$2!="lo"{print $2}' | cut -d@ -f1)
+  def_if=$(ip route show default | awk '{print $5; exit}')
+  section "Trenutna mreža (NetworkManager)"
+  ip -br a; ip route show default
+  nmcli -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null
+
+  iface=$(gum choose --header "Mrežni interfejs" --selected "${def_if:-${ifaces[0]}}" "${ifaces[@]}") || return 1
+  con=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null)
+  if [[ -z $con || $con == "--" ]]; then
+    mapfile -t cons < <(nmcli -g NAME connection show 2>/dev/null)
+    ((${#cons[@]})) || { err "Nema NetworkManager konekcija"; return 1; }
+    con=$(choose "$iface nema aktivnu konekciju – koju menjaš?" "${cons[@]}") || return 1
+  fi
+  uuid=$(nm_get "$con" connection.uuid)
+  cur_method=$(nm_get "$con" ipv4.method)
+  cur_addrs=$(nm_get "$con" ipv4.addresses)
+  cur_ip=$(cut -d, -f1 <<<"$cur_addrs" | xargs)
+  [[ -z $cur_ip ]] && cur_ip=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}')
+  raw_gw=$(nm_get "$con" ipv4.gateway); raw_dns=$(nm_get "$con" ipv4.dns); raw_search=$(nm_get "$con" ipv4.dns-search)
+  cur_gw=$raw_gw
+  [[ -z $cur_gw ]] && cur_gw=$(ip route show default dev "$iface" 2>/dev/null | awk '{print $3; exit}')
+  # DNS/search iz konekcije templejta (izvor istine); resolv.conf samo kao rezerva
+  cur_dns=$(sed 's/,/, /g' <<<"$raw_dns")
+  cur_search=$(sed 's/,/, /g' <<<"$raw_search")
+  if [[ -n $cur_dns ]]; then dns_src="iz NM konekcije (templejt)"
+  else
+    cur_dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null | paste -sd, - | sed 's/,/, /g')
+    [[ -n $cur_dns ]] && dns_src="iz /etc/resolv.conf (u konekciji nije nađen)" || dns_src="NIJE PRONAĐEN – unesi ručno"
+  fi
+  box "Konekcija: $con  ($iface, $cur_method)" \
+      "IP:       ${cur_ip:-?}" "Gateway:  ${cur_gw:-?}" \
+      "DNS:      ${cur_dns:-?}   ← $dns_src" \
+      "Search:   ${cur_search:-(nema)}"
+
+  net_ask "$cur_ip" "$cur_gw" "$cur_dns" "$cur_search" || return 1
+
+  section "Izmene (staro → novo)"
+  box "Konekcija:  $con" \
+      "Metod:      $cur_method  →  manual" \
+      "IP:         ${cur_addrs:-—}  →  $NET_IP" \
+      "Gateway:    ${cur_gw:-—}  →  $NET_GW" \
+      "DNS:        ${cur_dns:-—}  →  ${NET_DNS[*]}" \
+      "Search:     ${cur_search:-—}  →  ${NET_SEARCH[*]:-—}"
+  confirm "Snimiti izmene u konekciju '$con'?" || return 1
+
+  section "Bekap i upis"
+  nb="$BACKUP_DIR/networkmanager"; mkdir -p "$nb"
+  file=$(nmcli -g UUID,FILENAME connection show 2>/dev/null | awk -F: -v u="$uuid" '$1==u{print $2}')
+  nmcli connection show "$uuid" > "$nb/$uuid.txt" 2>/dev/null
+  if [[ -n $file && -f $file ]]; then cp -a "$file" "$nb/"; ok "Bekap: $nb/$(basename "$file")"
+  else ok "Bekap podešavanja: $nb/$uuid.txt"; fi
+  log "BACKUP NM $con ($uuid) -> $nb"
+  setvar NET_BACKUP "$nb"
+  cloudinit_disable_net
+  run "nmcli connection modify $con" nmcli connection modify "$uuid" \
+      ipv4.method manual ipv4.addresses "$NET_IP" ipv4.gateway "$NET_GW" \
+      ipv4.dns "$(IFS=,; echo "${NET_DNS[*]}")" ipv4.dns-search "$(IFS=,; echo "${NET_SEARCH[*]}")" \
+      ipv4.ignore-auto-dns yes connection.autoconnect yes || return 1
+  setvar NEW_IP "$NET_IP"; setvar NEW_GW "$NET_GW"
+
+  # rollback: vrati fajl konekcije (ako postoji), inače stare vrednosti preko nmcli
+  if [[ -n $file && -f $nb/$(basename "$file") ]]; then
+    rb="cp -a '$nb/$(basename "$file")' '$file'
+nmcli connection reload
+nmcli connection up '$uuid'"
+  else
+    rb="nmcli connection modify '$uuid' ipv4.method '$cur_method' ipv4.addresses '$cur_addrs' ipv4.gateway '$raw_gw' ipv4.dns '$raw_dns' ipv4.dns-search '$raw_search'
+nmcli connection up '$uuid'"
+  fi
+  net_apply "$iface" "$rb" nmcli connection up "$uuid"
+}
+
 # ============================ KORACI ==========================================
 
 step_info() {
-  local os users
-  os=$(. /etc/os-release; echo "$PRETTY_NAME")
+  local users
   users=$(awk -F: '$3>=1000 && $3<65534{print $1}' /etc/passwd | xargs)
-  box "Hostname:   $(hostname)" "OS:         $os" "Kernel:     $(uname -r)" \
+  box "Hostname:   $(hostname)" "OS:         $OS_NAME" "Kernel:     $(uname -r)" \
+      "Familija:   $OS_FAMILY  (paketi: $PKG, mreža: $NET_BACKEND, ssh: $SSH_SVC, admin grupa: $ADMIN_GROUP)" \
       "CPU:        $(nproc)    RAM: $(free -h | awk '/Mem:/{print $2}')" \
       "Korisnici:  $users" "Pokrenuto:  ${SUDO_USER:-root}" \
-      "Machine-id: $(cat /etc/machine-id 2>/dev/null)"
+      "Machine-id: $(cat /etc/machine-id 2>/dev/null)" \
+      "SELinux:    $(getenforce 2>/dev/null || echo 'nema')    Firewall: $(fw_type)"
+  os_supported || warn "$OS_NAME nije na listi testiranih verzija"
   section "Mreža"
   ip -br a; ip route show default
+  section "Vreme / NTP"
+  timedatectl 2>/dev/null | grep -E 'Local time|Time zone|synchronized|NTP service'
+  dim "  NTP: $(ntp_backend) – $(ntp_servers)"
   section "Diskovi i LVM"
   lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
   info "Zauzeće:";    df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay
   if command -v vgs >/dev/null; then info "LVM:"; vgs; lvs; fi
-  section "Netplan"
-  ls -l /etc/netplan/
+  if [[ $NET_BACKEND == netplan ]]; then
+    section "Netplan"
+    ls -l /etc/netplan/
+  else
+    section "NetworkManager"
+    nmcli -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null
+  fi
   section "Servisi"
-  info "Servisi:"
   for s in "${SERVICES[@]}"; do
     if ! svc_exists "$s"; then dim "  $s: ne postoji"
     elif svc_ok "$s"; then ok "$s"; else warn "$s nije aktivan"; fi
@@ -291,6 +801,7 @@ step_info() {
 # (dpkg-reconfigure i apt upgrade openssh-server rade restart) – pa "sshd -t" pukne.
 # Rešenje: RuntimeDirectoryPreserve=yes + folder uvek postoji (i posle reboot-a).
 ensure_sshd_rundir() {
+  [[ $OS_FAMILY == debian ]] || return 0   # RHEL koristi /var/empty/sshd
   local dropin=/etc/systemd/system/ssh.service.d/10-keep-rundir.conf
   if [[ ! -f $dropin ]]; then
     run_sh "ssh.service: ne briši /run/sshd pri stop/restart" \
@@ -304,6 +815,7 @@ ensure_sshd_rundir() {
 
 # Ako je ranije pukao apt/dpkg, paketi ostaju napola konfigurisani
 fix_dpkg() {
+  [[ $OS_FAMILY == debian ]] || return 0
   if [[ -n $(dpkg --audit 2>/dev/null) ]]; then
     warn "dpkg ima nedovršene pakete – popravljam"
     run "dpkg --configure -a" dpkg --configure -a
@@ -311,27 +823,8 @@ fix_dpkg() {
   fi
 }
 
-apt_update_all() {
-  section "Provera interneta"
-  check_internet || confirm "Nema interneta. Nastaviti ipak?" || return 1
-  section "Priprema (sshd folder, dpkg)"
-  export DEBIAN_FRONTEND=noninteractive
-  ensure_sshd_rundir
-  fix_dpkg
-  section "APT update / upgrade / autoremove"
-  run "apt update"     apt-get update || return 1
-  run "apt upgrade"    apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade || return 1
-  ensure_sshd_rundir
-  fix_dpkg
-  run "apt autoremove" apt-get -y autoremove --purge
-  if dpkg -s zabbix-agent2 &>/dev/null; then
-    ok "zabbix-agent2 verzija: $(dpkg-query -W -f='${Version}' zabbix-agent2)"
-  fi
-  [[ -f /var/run/reboot-required ]] && warn "Sistem traži reboot ($(cat /var/run/reboot-required.pkgs 2>/dev/null | xargs))"
-  return 0
-}
-step_update_start() { apt_update_all; }
-step_update_end()   { apt_update_all; }
+step_update_start() { pkg_update_all; }
+step_update_end()   { pkg_update_all; }
 
 step_hostname() {
   local cur new
@@ -379,13 +872,18 @@ step_identity() {
     ensure_sshd_rundir
     section "Brisanje i generisanje novih ključeva"
     run_sh "rm -rf /etc/ssh/ssh_host_*" "rm -rf /etc/ssh/ssh_host_*" || return 1
-    run "dpkg-reconfigure openssh-server" dpkg-reconfigure -f noninteractive openssh-server
+    if [[ $OS_FAMILY == debian ]]; then
+      run "dpkg-reconfigure openssh-server" dpkg-reconfigure -f noninteractive openssh-server
+    else
+      run "ssh-keygen -A (novi host ključevi)" ssh-keygen -A || return 1
+      command -v restorecon >/dev/null && run "SELinux: restorecon /etc/ssh" restorecon -R /etc/ssh
+    fi
     if [[ $DRY_RUN != 1 ]] && ! ls /etc/ssh/ssh_host_*_key &>/dev/null; then
-      run "ssh-keygen -A (fallback – dpkg-reconfigure nije napravio ključeve)" ssh-keygen -A || return 1
+      run "ssh-keygen -A (rezerva – ključevi nisu napravljeni)" ssh-keygen -A || return 1
     fi
     ensure_sshd_rundir
     run "sshd -t (provera konfiguracije)" sshd -t || return 1
-    run "Restart ssh" systemctl restart ssh || return 1
+    run "Restart $SSH_SVC" systemctl restart "$SSH_SVC" || return 1
     [[ $DRY_RUN == 1 ]] && return 0
 
     # 3. Poređenje staro ↔ novo
@@ -403,7 +901,7 @@ step_identity() {
     log "SSH fingerprints: $(printf '%s | ' "${rows[@]}")"
     ((same)) && { err "Neki ključ je ostao isti kao u templejtu!"; return 1; }
     ok "Svi host ključevi su novi (stari .pub sačuvani u $old_dir)"
-    svc_check ssh
+    svc_check "$SSH_SVC"
     warn "SSH klijent će prijaviti promenjen host key – očekivano (na svom računaru: ssh-keygen -R <ip>)."
   fi
   section "machine-id"
@@ -417,6 +915,7 @@ step_identity() {
 }
 
 # ============================ DISKOVI / STORAGE ===============================
+fs_order() { [[ $OS_FAMILY == rhel ]] && echo "xfs ext4" || echo "ext4 xfs"; }
 part_name() { if [[ $1 =~ [0-9]$ ]]; then echo "${1}p1"; else echo "${1}1"; fi; }
 
 # Diskovi bez particija, bez potpisa (fs/LVM) i nemontirani
@@ -462,7 +961,7 @@ grow_partition() {
     pn=$(cat "/sys/class/block/$name/partition")
     pk=$(lsblk -no PKNAME "$dev" | head -1)
     [[ -w /sys/class/block/$pk/device/rescan ]] && echo 1 > "/sys/class/block/$pk/device/rescan"
-    ensure_pkg growpart cloud-guest-utils || return 1
+    ensure_pkg growpart growpart || return 1
     dim "\$ growpart /dev/$pk $pn"; log "RUN growpart /dev/$pk $pn"
     if [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – preskočeno"; return 0; fi
     out=$(growpart "/dev/$pk" "$pn" 2>&1); rc=$?
@@ -542,7 +1041,7 @@ ask_mountpoint() {
   echo "$mp"
 }
 make_fs() {  # make_fs dev fs label
-  [[ $2 == xfs ]] && { ensure_pkg mkfs.xfs xfsprogs || return 1; }
+  [[ $2 == xfs ]] && { ensure_pkg mkfs.xfs xfs || return 1; }
   if [[ $2 == xfs ]]; then run "mkfs.xfs -L $3 $1" mkfs.xfs -f -L "$3" "$1"
   else run "mkfs.ext4 -L $3 $1" mkfs.ext4 -F -L "$3" "$1"; fi
 }
@@ -658,7 +1157,7 @@ disk_new_lvm() {
   vg=$(ask_req "Volume Group" "${name}-vg") || return 1
   vgs "$vg" &>/dev/null && { err "VG $vg već postoji (za dodavanje u postojeći izaberi opciju B)"; return 1; }
   lv=$(ask_req "Logical Volume" "${name}-lv") || return 1
-  fs=$(choose "Fajl sistem" ext4 xfs) || return 1
+  fs=$(choose "Fajl sistem" $(fs_order)) || return 1
   label=$(ask_label "$name" "$fs") || return 1
   mp=$(ask_mountpoint "/mnt/$name") || return 1
   size=$(choose "Veličina LV-a" "Ceo disk (100%FREE)" "Zadat broj GB (ostatak ostaje u VG)") || return 1
@@ -688,7 +1187,7 @@ disk_new_plain() {
   local disk name mp fs label
   disk=$(disk_pick "Izaberi NOV disk (bez LVM-a)") || return 1
   name=$(ask_req "Namena / naziv" "data") || return 1
-  fs=$(choose "Fajl sistem" ext4 xfs) || return 1
+  fs=$(choose "Fajl sistem" $(fs_order)) || return 1
   label=$(ask_label "$name" "$fs") || return 1
   mp=$(ask_mountpoint "/mnt/$name") || return 1
   box "Disk: $disk ($(lsblk -dno SIZE "$disk"))" "Particija: GPT $(part_name "$disk")" \
@@ -706,7 +1205,7 @@ share_mount() {
   local type src mp user dom pass cred uid opts nm
   type=$(choose "Tip share-a" "SMB / CIFS (Windows share)" "NFS") || return 1
   if [[ $type == SMB* ]]; then
-    ensure_pkg mount.cifs cifs-utils || return 1
+    ensure_pkg mount.cifs cifs || return 1
     src=$(ask_req "Share" "" "//server.domen.local/share") || return 1
     [[ $src == //*/* ]] || { err "Format: //server/share"; return 1; }
     nm=$(basename "$src")
@@ -725,7 +1224,7 @@ share_mount() {
     opts="credentials=$cred,uid=$(id -u "$uid"),gid=$(id -g "$uid"),file_mode=0660,dir_mode=0770,vers=3.0,_netdev,nofail,x-systemd.automount"
     fstab_add "$src" "$mp" cifs "$opts" 0
   else
-    ensure_pkg mount.nfs nfs-common || return 1
+    ensure_pkg mount.nfs nfs-client || return 1
     src=$(ask_req "NFS export" "" "server:/export/putanja") || return 1
     [[ $src == *:/* ]] || { err "Format: server:/putanja"; return 1; }
     mp=$(ask_mountpoint "/mnt/$(basename "${src#*:}")") || return 1
@@ -756,12 +1255,15 @@ share_create() {
       [[ $u == @* ]] && continue
       pdbedit -L 2>/dev/null | grep -q "^$u:" || { info "Samba lozinka za $u:"; run_tty "smbpasswd -a $u" smbpasswd -a "$u"; }
     done
-    run "Restart smbd" systemctl restart smbd || return 1
-    ufw status 2>/dev/null | grep -q "Status: active" && run "ufw allow Samba" ufw allow samba
-    svc_check smbd
+    local smbsvc=smbd; [[ $OS_FAMILY == rhel ]] && smbsvc=smb
+    selinux_label_samba "$dir"
+    run "enable --now $smbsvc" systemctl enable --now "$smbsvc" || return 1
+    run "Restart $smbsvc" systemctl restart "$smbsvc" || return 1
+    fw_allow_service samba
+    svc_check "$smbsvc"
     ok "Share: \\\\$(hostname)\\$name"
   else
-    ensure_pkg exportfs nfs-kernel-server || return 1
+    ensure_pkg exportfs nfs-server || return 1
     clients=$(ask_req "Dozvoljeni klijenti (IP ili mreža)" "" "npr. 192.168.10.0/24") || return 1
     nopts=$(ask_req "NFS opcije" "rw,sync,no_subtree_check") || return 1
     line="$dir  $clients($nopts)"
@@ -770,7 +1272,7 @@ share_create() {
     run_sh "Upis u /etc/exports: $line" "printf '%s\n' '$line' >> /etc/exports" || return 1
     run "exportfs -ra" exportfs -ra || return 1
     run "Restart nfs-server" systemctl enable --now nfs-server
-    ufw status 2>/dev/null | grep -q "Status: active" && run "ufw allow NFS" ufw allow from "$clients" to any port nfs
+    fw_allow_service nfs "$clients"
     exportfs -v
     ok "Klijent: mount $(hostname):$dir /mnt/..."
   fi
@@ -885,7 +1387,11 @@ zbx_hostname() {
 }
 
 step_zabbix() {
-  [[ -f $ZBX_CONF ]] || { warn "Nema $ZBX_CONF – preskačem"; return 0; }
+  if [[ ! -f $ZBX_CONF ]] && ! pkg_installed zabbix-agent2; then
+    zbx_install || { warn "zabbix-agent2 nije instaliran – preskačem konfiguraciju"; return 0; }
+  fi
+  [[ -f $ZBX_CONF || $DRY_RUN == 1 ]] || { err "Nema $ZBX_CONF"; return 1; }
+  [[ -f $ZBX_CONF ]] || return 0
   local cur_srv cur_act srv act amode f
   cur_srv=$(zbx_get Server); cur_act=$(zbx_get ServerActive)
 
@@ -947,6 +1453,7 @@ step_zabbix() {
   run "Restart zabbix-agent2" systemctl restart zabbix-agent2 || return 1
   sleep 3
   section "Provera rada agenta"
+  zbx_firewall
   zbx_verify
 }
 
@@ -1031,7 +1538,7 @@ find_auto_dir() {
 }
 
 # ---- Cynet: provera instalacije i deinstalacija ----
-cy_pkgs()      { dpkg -l 2>/dev/null | awk '$1 ~ /^ii/ && tolower($2) ~ /cynet/ {print $2}' | xargs; }
+cy_pkgs()      { pkg_find cynet; }
 cy_installed() { svc_exists cyservice || [[ -n $(cy_pkgs) ]]; }
 
 cy_uninstall() {
@@ -1051,8 +1558,8 @@ cy_uninstall() {
     chmod +x "$un"
     ( cd "$(dirname "$un")" && run_tty "Cynet deinstalacija" "./$(basename "$un")" ) || warn "Uninstaller je vratio grešku – proveravam stanje"
   elif [[ -n $pkgs ]]; then
-    warn "Nema cy_uninstall.sh – uklanjam pakete preko apt-a"
-    run "apt purge $pkgs" apt-get -y purge $pkgs || return 1
+    warn "Nema cy_uninstall.sh – uklanjam pakete preko $PKG"
+    pkg_purge $pkgs || return 1
   else
     err "Nema ni uninstallera ni Cynet paketa"; return 1
   fi
@@ -1063,7 +1570,7 @@ cy_uninstall() {
   pkgs=$(cy_pkgs)
   if [[ -n $pkgs ]]; then
     warn "Ostali su paketi: $pkgs"
-    confirm "Ukloniti ih sa apt purge?" && run "apt purge $pkgs" apt-get -y purge $pkgs
+    confirm "Ukloniti ih ($PKG)?" && pkg_purge $pkgs
   fi
   if cy_installed; then warn "Ostaci Cynet-a i dalje postoje (servis ili paket) – proveri ručno"
   else ok "Cynet deinstaliran (nema servisa ni paketa)"; fi
@@ -1133,7 +1640,14 @@ step_cynet() {
 
 step_user_rename() {
   local old new full p1 p2 f
-  old=$(ask_req "Postojeći user" "$OLD_USER_DEFAULT") || return 1
+  local -a hu
+  if id "$OLD_USER_DEFAULT" &>/dev/null; then
+    old=$(ask_req "Postojeći user iz templejta" "$OLD_USER_DEFAULT") || return 1
+  else
+    mapfile -t hu < <(awk -F: '$3>=1000 && $3<65534{print $1}' /etc/passwd | grep -vx "${SUDO_USER:-root}")
+    if ((${#hu[@]})); then old=$(choose "Koji user iz templejta se preimenuje?" "${hu[@]}") || return 1
+    else old=$(ask_req "Postojeći user iz templejta" "") || return 1; fi
+  fi
   id "$old" &>/dev/null || { err "User $old ne postoji"; return 1; }
   [[ ${SUDO_USER:-} == "$old" ]] && { err "Ulogovan si kao $old – uloguj se kao privremeni admin ($(temp_user)) i pokreni ponovo."; return 1; }
   new=$(ask_req "Novi username" "$(getvar NEW_USER)") || return 1
@@ -1181,7 +1695,7 @@ step_user_rename() {
   section "Rezultat"
   setvar NEW_USER "$new"
   id "$new"; ls -ld "/home/$new" 2>/dev/null
-  id -nG "$new" | grep -qw sudo && ok "$new je u sudo grupi" || warn "$new NIJE u sudo grupi (sudo usermod -aG sudo $new)"
+  id -nG "$new" | grep -qw "$ADMIN_GROUP" && ok "$new je u $ADMIN_GROUP grupi" || warn "$new NIJE u $ADMIN_GROUP grupi (usermod -aG $ADMIN_GROUP $new)"
 }
 
 step_services() {
@@ -1211,17 +1725,17 @@ step_services() {
   return 0
 }
 
-# netplan_read <iface> <dns|search>  → vrednosti iz postojećih /etc/netplan/*.yaml, razdvojene zarezom
+# netplan_read <iface> <dns|search>  → vrednosti iz postojećih $NETPLAN_DIR/*.yaml, razdvojene zarezom
 # Prvo traži pod tim interfejsom; ako ga nema (drugo ime NIC-a na klonu), uzima prvi koji nađe.
 netplan_read() {
   local iface=$1 field=$2 key out=""
   [[ $field == dns ]] && key=addresses || key=search
   if command -v python3 >/dev/null && python3 -c 'import yaml' 2>/dev/null; then
-    out=$(python3 - "$iface" "$key" <<'PY'
+    out=$(python3 - "$iface" "$key" "$NETPLAN_DIR" <<'PY'
 import sys, glob, yaml
 iface, key = sys.argv[1], sys.argv[2]
 mine, other = [], []
-for f in sorted(glob.glob('/etc/netplan/*.yaml')):
+for f in sorted(glob.glob(sys.argv[3] + '/*.yaml')):
     try:
         d = yaml.safe_load(open(f)) or {}
     except Exception:
@@ -1246,13 +1760,13 @@ PY
 }
 
 step_netplan() {
-  local ifaces iface def_if cur_ip cur_gw cur_dns np_dns np_search dns_src ip mask pfx gw dns search mode secs nb
+  local ifaces iface def_if cur_ip cur_gw cur_dns np_dns np_search dns_src nb
   mapfile -t ifaces < <(ip -o link show | awk -F': ' '$2!="lo"{print $2}' | cut -d@ -f1)
   def_if=$(ip route show default | awk '{print $5; exit}')
   section "Trenutna mreža"
   info "Trenutna konfiguracija:"
   ip -br a; ip route show default
-  for f in /etc/netplan/*.yaml; do [[ -f $f ]] && { dim "── $f"; cat "$f"; }; done
+  for f in $NETPLAN_DIR/*.yaml; do [[ -f $f ]] && { dim "── $f"; cat "$f"; }; done
 
   iface=$(gum choose --header "Mrežni interfejs" --selected "${def_if:-${ifaces[0]}}" "${ifaces[@]}") || return 1
   cur_ip=$(ip -o -4 addr show dev "$iface" | awk '{print $4; exit}')
@@ -1261,7 +1775,7 @@ step_netplan() {
   np_dns=$(netplan_read "$iface" dns)
   np_search=$(netplan_read "$iface" search)
   cur_dns=$(resolvectl dns "$iface" 2>/dev/null | cut -d: -f2- | xargs | sed 's/ /, /g')
-  if [[ -n $np_dns ]]; then dns_src="iz /etc/netplan (templejt)"
+  if [[ -n $np_dns ]]; then dns_src="iz $NETPLAN_DIR (templejt)"
   elif [[ -n $cur_dns ]]; then dns_src="iz resolvectl (u netplan-u nije nađen)"; np_dns=$cur_dns
   else dns_src="NIJE PRONAĐEN – unesi ručno"; fi
   box "Pročitano sa sistema za $iface:" \
@@ -1269,33 +1783,20 @@ step_netplan() {
       "DNS:      ${np_dns:-?}   ← $dns_src" \
       "Search:   ${np_search:-(nema)}"
 
-  section "Nova mrežna podešavanja"
-  ip=$(ask_req "IP (CIDR '10.0.0.5/24' ili 'IP MASKA')" "$(getvar NEW_IP)" "trenutno: $cur_ip") || return 1
-  if [[ $ip == *" "* ]]; then
-    read -r ip mask <<<"$ip"
-    pfx=$(mask2cidr "$mask") || { err "Neispravna maska $mask"; return 1; }
-    ip="$ip/$pfx"; info "→ $ip"
-  fi
-  [[ $ip == */* ]] || { err "Fali prefiks (/24...)"; return 1; }
-  valid_ip "${ip%/*}" && [[ ${ip#*/} =~ ^[0-9]+$ ]] && ((${ip#*/} <= 32)) || { err "Neispravna IP adresa"; return 1; }
-  gw=$(ask_req "Gateway" "$(getvar NEW_GW)" "trenutno: $cur_gw") || return 1
-  valid_ip "$gw" || { err "Neispravan gateway"; return 1; }
-  dns=$(ask_req "DNS (zarezom) – Enter = zadrži iz templejta" "$np_dns" "npr. 10.0.0.53, 10.0.0.54") || return 1
-  read -ra dns_arr <<<"$(tr ',;' '  ' <<<"$dns")"
-  for d in "${dns_arr[@]}"; do valid_ip "$d" || { err "Neispravan DNS: $d"; return 1; }; done
-  search=$(ask "Search domen(i), opciono – Enter = zadrži" "$np_search") || return 1
-  read -ra search_arr <<<"$(tr ',;' '  ' <<<"$search")"
+  net_ask "$cur_ip" "$cur_gw" "$np_dns" "$np_search" || return 1
+  local ip=$NET_IP gw=$NET_GW
+  local -a dns_arr=("${NET_DNS[@]}") search_arr=("${NET_SEARCH[@]}")
 
   section "Netplan fajl"
   # --- Koji postojeći netplan fajl se menja (ime se NE menja) ---
   local target tmp f others=() np_files cand
-  mapfile -t np_files < <(ls /etc/netplan/*.yaml 2>/dev/null)
+  mapfile -t np_files < <(ls $NETPLAN_DIR/*.yaml 2>/dev/null)
   mapfile -t cand < <(grep -lE "^[[:space:]]+$iface:" "${np_files[@]}" 2>/dev/null)
   if ((${#cand[@]} == 1)); then target=${cand[0]}
   elif ((${#cand[@]} > 1)); then target=$(choose "Interfejs $iface je u više fajlova – koji menjaš?" "${cand[@]}") || return 1
   elif ((${#np_files[@]} == 1)); then target=${np_files[0]}
   elif ((${#np_files[@]} > 1)); then target=$(choose "Koji netplan fajl menjaš?" "${np_files[@]}") || return 1
-  else target=/etc/netplan/50-cloud-init.yaml; warn "U /etc/netplan nema fajla – praviću $target"; fi
+  else target=$NETPLAN_DIR/50-cloud-init.yaml; warn "U $NETPLAN_DIR nema fajla – praviću $target"; fi
   for f in "${cand[@]}"; do [[ $f != "$target" ]] && others+=("$f"); done
   info "Menja se postojeći fajl: $target"
 
@@ -1353,10 +1854,10 @@ PY
   confirm "Snimiti izmene u $target?" || { rm -f "$tmp"; return 1; }
 
   section "Bekap i upis"
-  # Bekap celog /etc/netplan (van /etc/netplan, jer netplan čita sve *.yaml)
+  # Bekap celog $NETPLAN_DIR (van $NETPLAN_DIR, jer netplan čita sve *.yaml)
   nb="$BACKUP_DIR/netplan"
-  mkdir -p "$nb"; cp -a /etc/netplan/. "$nb/"
-  ok "Bekap: $nb"; log "BACKUP /etc/netplan -> $nb"
+  mkdir -p "$nb"; cp -a $NETPLAN_DIR/. "$nb/"
+  ok "Bekap: $nb"; log "BACKUP $NETPLAN_DIR -> $nb"
   setvar NETPLAN_BACKUP "$nb"; setvar NETPLAN_TARGET "$target"
   if [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – fajl nije upisan"; rm -f "$tmp"; return 0; fi
   for f in "${others[@]}"; do rm -f "$f"; dim "  uklonjen (u bekapu): $f"; done
@@ -1369,65 +1870,27 @@ PY
   fi
   if ! run "netplan generate (validacija)" netplan generate; then
     err "Neispravan netplan – vraćam stari"
-    rm -f /etc/netplan/*.yaml; cp -a "$nb"/*.yaml /etc/netplan/ 2>/dev/null; return 1
+    rm -f $NETPLAN_DIR/*.yaml; cp -a "$nb"/*.yaml $NETPLAN_DIR/ 2>/dev/null; return 1
   fi
   setvar NEW_IP "$ip"; setvar NEW_GW "$gw"
 
-  section "Primena"
-  mode=$(choose "Kako primeniti?" \
-    "Apply sa AUTO-ROLLBACK-om (preporučeno preko SSH)" \
-    "Apply odmah, bez rollback-a (vCenter konzola)" \
-    "Ne primenjuj sada (važi posle reboot-a)") || return 1
-
-  case $mode in
-    *ROLLBACK*)
-      secs=$(ask_req "Rollback za koliko sekundi ako ne potvrdiš" "$NETPLAN_ROLLBACK_SEC_DEFAULT") || return 1
-      cat > "$STATE_DIR/netplan-rollback.sh" <<EOF
-#!/bin/sh
-rm -f /etc/netplan/*.yaml
-cp -a "$nb"/*.yaml /etc/netplan/
-chmod 600 /etc/netplan/*.yaml
-netplan apply
-echo "[\$(date '+%F %T')] NETPLAN ROLLBACK izvršen (vraćen $nb)" >> "$LOG_FILE"
-EOF
-      chmod +x "$STATE_DIR/netplan-rollback.sh"
-      systemctl stop "$ROLLBACK_UNIT.timer" &>/dev/null; systemctl reset-failed "$ROLLBACK_UNIT" &>/dev/null
-      run "Rollback zakazan za ${secs}s" systemd-run --unit="$ROLLBACK_UNIT" --on-active="${secs}s" "$STATE_DIR/netplan-rollback.sh" || return 1
-      gum style --border thick --border-foreground "$C_WARN" --padding "1 2" \
-        "SSH veza na staroj IP će sada verovatno pući." \
-        "1. U vCenter-u prebaci mrežni adapter na novi VLAN / Port Group" \
-        "2. Poveži se na novu IP: ssh <user>@${ip%/*}" \
-        "3. Pokreni ponovo: sudo $0  →  potvrdi novu mrežu" \
-        "Ako ne potvrdiš za ${secs}s, stara mreža se vraća automatski."
-      confirm "Primeniti sada?" || { systemctl stop "$ROLLBACK_UNIT.timer"; return 1; }
-      systemd-run --unit=vmprov-netplan-apply --collect netplan apply
-      sleep 4
-      ip -br a show "$iface"; ip route show default
-      if ping -c2 -W2 "$gw" &>/dev/null; then ok "Gateway $gw odgovara"; else warn "Gateway $gw ne odgovara (VLAN u vCenter-u?)"; fi
-      confirm_network
-      ;;
-    *bez*)
-      confirm "Primeniti odmah (bez rollback-a)?" || return 1
-      run "netplan apply" netplan apply || return 1
-      sleep 3; ip -br a show "$iface"; ip route show default
-      ping -c2 -W2 "$gw" &>/dev/null && ok "Gateway $gw odgovara" || warn "Gateway $gw ne odgovara (VLAN u vCenter-u?)"
-      ;;
-    *) ok "Konfiguracija snimljena – primeniće se pri sledećem boot-u / netplan apply" ;;
-  esac
-  return 0
+  net_apply "$iface" "rm -f $NETPLAN_DIR/*.yaml
+cp -a '$nb'/*.yaml $NETPLAN_DIR/
+chmod 600 $NETPLAN_DIR/*.yaml
+netplan apply" netplan apply
 }
 
 # Ako je rollback tajmer aktivan – pitaj da li mreža radi
 confirm_network() {
   systemctl is-active --quiet "$ROLLBACK_UNIT.timer" || return 0
   gum style --border thick --border-foreground "$C_WARN" --padding "0 2" \
-    "Aktivan je netplan AUTO-ROLLBACK" "$(systemctl list-timers "$ROLLBACK_UNIT.timer" --no-pager --no-legend | awk '{print "Ističe za: "$4" "$5}')" \
+    "Aktivan je mrežni AUTO-ROLLBACK" "$(systemctl list-timers "$ROLLBACK_UNIT.timer" --no-pager --no-legend | awk '{print "Ističe za: "$4" "$5}')" \
     "IP: $(ip -o -4 addr show scope global | awk '{print $2" "$4}' | xargs)"
   local a
   a=$(choose "Da li nova mreža radi?" "Radi – OTKAŽI rollback" "Ne radi – vrati staru mrežu ODMAH" "Kasnije") || return 0
   case $a in
-    Radi*) systemctl stop "$ROLLBACK_UNIT.timer"; ok "Rollback otkazan – nova mreža je trajna"; log "Netplan potvrđen";;
-    Ne*)   systemctl stop "$ROLLBACK_UNIT.timer"; "$STATE_DIR/netplan-rollback.sh"; warn "Stara mreža vraćena";;
+    Radi*) systemctl stop "$ROLLBACK_UNIT.timer"; ok "Rollback otkazan – nova mreža je trajna"; log "Nova mreža potvrđena";;
+    Ne*)   systemctl stop "$ROLLBACK_UNIT.timer"; "$NET_ROLLBACK"; warn "Stara mreža vraćena";;
   esac
 }
 
@@ -1446,8 +1909,8 @@ step_tmpadmin() {
     return 1
   fi
   section "Provera pre brisanja"
-  others=$(getent group sudo | cut -d: -f4 | tr ',' '\n' | grep -vx "$tu" | grep -v '^$' | xargs)
-  if [[ -z $others ]]; then err "Nema drugog usera u sudo grupi – zaključao bi se! Prekidam."; return 1; fi
+  others=$(getent group "$ADMIN_GROUP" | cut -d: -f4 | tr ',' '\n' | grep -vx "$tu" | grep -v '^$' | xargs)
+  if [[ -z $others ]]; then err "Nema drugog usera u $ADMIN_GROUP grupi – zaključao bi se! Prekidam."; return 1; fi
   ok "Ostali sudo useri: $others"
   who | grep -w "$tu" && warn "$tu je trenutno ulogovan"
   confirm "Obrisati usera $tu i /home/$tu?" || return 1
@@ -1481,7 +1944,7 @@ step_final() {
   [[ -n $nh ]] && chk "Hostname = $nh" test "$(hostname)" = "$nh"
   chk "/etc/hosts sadrži $(hostname)" grep -qw "$(hostname)" /etc/hosts
   [[ -n $nu ]] && chk "User $nu postoji" id "$nu"
-  [[ -n $nu ]] && chk "$nu je u sudo grupi" bash -c "id -nG '$nu' | grep -qw sudo"
+  [[ -n $nu ]] && chk "$nu je u $ADMIN_GROUP grupi" bash -c "id -nG '$nu' | grep -qw $ADMIN_GROUP"
   chk "User $old ne postoji"  bash -c "! id '$old'"
   if [[ -n $tu ]]; then
     chk "Privremeni user $tu ne postoji" bash -c "! id '$tu'"
@@ -1497,17 +1960,21 @@ step_final() {
   for s in "${SERVICES[@]}"; do chk "Servis $s aktivan" svc_ok "$s"; done
   chk "Nema failed servisa" bash -c '[[ -z $(systemctl --failed --no-legend) ]]'
   chk "Netplan rollback nije na čekanju" bash -c "! systemctl is-active --quiet $ROLLBACK_UNIT.timer"
-  chk "Reboot nije potreban" test ! -f /var/run/reboot-required
+  chk "Vreme sinhronizovano (NTP)" ntp_synced
+  chk "Reboot nije potreban" no_reboot_required
 
   section "Izveštaj"
   rep="/root/vm-provision-report-$(hostname)-$(date +%Y%m%d-%H%M).txt"
   {
     echo "=== VM PROVISION IZVEŠTAJ  $(ts) ==="
+    echo "OS: $OS_NAME"
     echo "Hostname: $(hostname)   Domen: $(getvar DOMAIN)   User: ${nu:-?}"
     echo; printf '%s\n' "${REPORT[@]}"
     echo; echo "--- IP ---";      ip -br a; ip route
-    echo; echo "--- DNS ---";     resolvectl dns 2>/dev/null
-    echo; echo "--- Netplan ---"; cat /etc/netplan/*.yaml 2>/dev/null
+    echo; echo "--- DNS ---";     grep -E '^(nameserver|search)' /etc/resolv.conf 2>/dev/null
+    if [[ $NET_BACKEND == netplan ]]; then echo; echo "--- Netplan ---"; cat /etc/netplan/*.yaml 2>/dev/null
+    else echo; echo "--- NetworkManager ---"; nmcli -f NAME,DEVICE,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS device show 2>/dev/null; fi
+    echo; echo "--- Vreme / NTP ---"; timedatectl 2>/dev/null; echo "NTP serveri: $(ntp_servers)"
     echo; echo "--- Diskovi ---"; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
     echo; df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay
     echo; command -v vgs >/dev/null && { vgs; lvs; }
@@ -1540,7 +2007,7 @@ step_final() {
 status_bar() {
   local ip; ip=$(ip -o -4 addr show scope global | awk '{print $4}' | xargs)
   gum style --border double --border-foreground "$C_MAIN" --padding "0 2" \
-    "$(gum style --bold --foreground "$C_MAIN" 'VM PROVISION – Ubuntu templejt')" \
+    "$(gum style --bold --foreground "$C_MAIN" "VM PROVISION – $OS_NAME")" \
     "host: $(hostname)   user: ${SUDO_USER:-root}   ip: ${ip:-?}   domen: $(getvar DOMAIN)" \
     "$([[ $DRY_RUN == 1 ]] && echo '*** DRY-RUN – ništa se ne menja ***')"
 }
@@ -1630,7 +2097,7 @@ reset_status() {
   for i in "${!STEPS[@]}"; do is_done $((i+1)) && done_items+=("$(printf '%02d' $((i+1))). ${STEPS[$i]#*|}"); done
   ((${#done_items[@]})) || { dim "Nijedan korak nije označen."; pause; return; }
   sel=$(gum choose --no-limit --header "Space = označi, Enter = resetuj" "${done_items[@]}") || return
-  while read -r n; do [[ -n $n ]] && rm -f "$STATE_DIR/step$((10#${n%%.*})).done"; done <<<"$sel"
+  while read -r n; do [[ -n $n ]] && rm -f "$STATE_DIR/$(step_fn $((10#${n%%.*}))).done"; done <<<"$sel"
 }
 
 # Uputstvo (UPUTSTVO.md pored skripte; link /usr/local/sbin/vm-provision se razrešava)
@@ -1670,6 +2137,11 @@ ensure_gum() {
   command -v gum >/dev/null && return 0
   echo "gum (TUI alat) nije instaliran. Instaliram iz Charm repozitorijuma..."
   read -rp "Nastaviti? [Y/n] " a </dev/tty; [[ $a =~ ^[Nn] ]] && exit 1
+  if [[ $OS_FAMILY == rhel ]]; then
+    printf '[charm]\nname=Charm\nbaseurl=https://repo.charm.sh/yum/\nenabled=1\ngpgcheck=1\ngpgkey=https://repo.charm.sh/yum/gpg.key\n' > /etc/yum.repos.d/charm.repo
+    rpm --import https://repo.charm.sh/yum/gpg.key && "$PKG" -y install gum || exit 1
+    return 0
+  fi
   apt-get update && apt-get install -y curl gpg ca-certificates || exit 1
   mkdir -p /etc/apt/keyrings
   curl -fsSL https://repo.charm.sh/apt/gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/charm.gpg || exit 1
@@ -1681,6 +2153,9 @@ usage() {
   echo "Upotreba: sudo $0 [--dry-run] [--step N] [--list]"
   echo; for i in "${!STEPS[@]}"; do printf '  %2d. %s\n' $((i+1)) "${STEPS[$i]#*|}"; done
 }
+
+# Testovi učitavaju samo funkcije (tests/run-tests.sh)
+[[ ${VMPROV_SOURCE_ONLY:-0} == 1 ]] && return 0
 
 # ============================ START ==========================================
 STEP_ARG=""
@@ -1700,6 +2175,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 mkdir -p "$STATE_DIR"; touch "$LOG_FILE"; chmod 600 "$LOG_FILE"
+detect_os
 temp_user >/dev/null
 ensure_gum
 # gum podrazumevano koristi ljubičasto-plavu i roze – sve prebaci na zelenu/crnu
@@ -1710,6 +2186,12 @@ export GUM_CHOOSE_HEADER_FOREGROUND=$C_MAIN GUM_CHOOSE_CURSOR_FOREGROUND=$C_MAIN
        GUM_CONFIRM_UNSELECTED_BACKGROUND=$C_BLACK GUM_CONFIRM_UNSELECTED_FOREGROUND=$C_MAIN \
        GUM_INPUT_PROMPT_FOREGROUND=$C_MAIN GUM_INPUT_CURSOR_FOREGROUND=$C_MAIN \
        GUM_INPUT_PLACEHOLDER_FOREGROUND=$C_MAIN GUM_INPUT_HEADER_FOREGROUND=$C_MAIN
+
+log "OS: $OS_NAME | familija: $OS_FAMILY | paketi: $PKG | mreža: $NET_BACKEND | ssh: $SSH_SVC | admin grupa: $ADMIN_GROUP"
+if ! os_supported; then
+  warn "$OS_NAME nije na listi testiranih (Ubuntu 20/22/24/26, RHEL-familija 8/9/10)"
+  confirm "Nastaviti ipak?" || exit 1
+fi
 
 if [[ -n $STEP_ARG ]]; then
   [[ $STEP_ARG =~ ^[0-9]+$ ]] && ((STEP_ARG >= 1 && STEP_ARG <= ${#STEPS[@]})) || { usage; exit 1; }

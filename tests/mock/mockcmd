@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Simulirane sistemske komande za testove. Svaki poziv se upisuje u $MOCK_LOG.
+# Ponašanje: MOCK_FAMILY (debian|rhel), MOCK_INSTALLED (paketi), MOCK_UNITS (systemd jedinice),
+#            MOCK_FW (none|firewalld|ufw), MOCK_SELINUX (Enforcing|Disabled), GUM_ANSWERS (fajl sa odgovorima)
+cmd=$(basename "$0")
+echo "$cmd $*" >> "${MOCK_LOG:-/dev/null}"
+has() { [[ " ${2} " == *" $1 "* ]]; }
+
+case $cmd in
+# ---------------------------------------------------------------- gum
+gum)
+  sub=$1; shift
+  # GUM_ANSWERS: linije "regex<TAB>odgovor" – regex se poredi sa prompt/header tekstom
+  # "!regex<TAB>odgovor" = jednokratan odgovor (troši se), "regex<TAB>odgovor" = uvek
+  answer() { [[ -f ${GUM_ANSWERS:-} ]] || return 1
+    local re ans n=0 once; while IFS=$'\t' read -r re ans; do
+      n=$((n+1)); [[ -z $re || $re == \#* ]] && continue
+      once=0; [[ $re == \!* ]] && { once=1; re=${re:1}; }
+      if [[ $1 =~ $re ]]; then
+        ((once)) && sed -i "${n}d" "$GUM_ANSWERS"
+        printf '%s' "$ans"; return 0
+      fi
+    done < "$GUM_ANSWERS"; return 1; }
+  case $sub in
+    style)
+      out=(); while (($#)); do case $1 in --bold|--italic|--faint) shift ;; --*) shift 2 ;; *) out+=("$1"); shift ;; esac; done
+      printf '%s\n' "${out[@]}" ;;
+    input)
+      prompt="" value="" pw=0
+      while (($#)); do case $1 in --prompt) prompt=$2; shift 2 ;; --value) value=$2; shift 2 ;; --password) pw=1; shift ;; --*) shift 2 ;; *) shift ;; esac; done
+      if a=$(answer "$prompt"); then printf '%s\n' "$a"
+      elif ((pw)); then echo "Test1234!"
+      else printf '%s\n' "$value"; fi
+      echo "  [gum input] $prompt => ${a:-$value}" >&2 ;;
+    choose)
+      header="" sel="" opts=()
+      while (($#)); do case $1 in --header) header=$2; shift 2 ;; --selected) sel=$2; shift 2 ;; --no-limit) shift ;; --height|--cursor) shift 2 ;; *) opts+=("$1"); shift ;; esac; done
+      pick=""
+      if a=$(answer "$header"); then for o in "${opts[@]}"; do [[ $o =~ $a ]] && { pick=$o; break; }; done; fi
+      [[ -z $pick && -n $sel ]] && pick=$sel
+      [[ -z $pick ]] && pick=${opts[0]}
+      echo "  [gum choose] $header => $pick" >&2
+      printf '%s\n' "$pick" ;;
+    confirm)
+      prompt=""; for x in "$@"; do [[ $x != --* ]] && prompt=$x; done
+      a=$(answer "$prompt") || a=yes
+      echo "  [gum confirm] $prompt => $a" >&2
+      [[ $a == yes ]] ;;
+    *) exit 0 ;;
+  esac ;;
+# ---------------------------------------------------------------- paketi
+rpm)
+  case $1 in
+    -q) shift
+        if [[ $1 == --qf ]]; then shift 2; has "$1" "$MOCK_INSTALLED" && echo "7.4.5-release1.el9" || exit 1
+        else has "$1" "$MOCK_INSTALLED" || exit 1; fi ;;
+    -qa) printf '%s\n' $MOCK_INSTALLED ;;
+    *) exit 0 ;;
+  esac ;;
+dpkg-query)
+  pkg=${*: -1}
+  if [[ $* == *Status* ]]; then has "$pkg" "$MOCK_INSTALLED" && echo "install ok installed" || exit 1
+  else has "$pkg" "$MOCK_INSTALLED" && echo "1:7.4.5-1+ubuntu" || exit 1; fi ;;
+dpkg)
+  [[ $1 == -l ]] && for p in $MOCK_INSTALLED; do echo "ii  $p  1.0  amd64  mock"; done
+  exit 0 ;;
+dnf|yum)
+  [[ $1 == needs-restarting ]] && exit 0
+  exit 0 ;;
+apt-get|apt-config|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
+  exit 0 ;;
+# ---------------------------------------------------------------- systemd
+systemctl)
+  args=("$@"); unit=""; for a in "${args[@]}"; do [[ $a != -* && $a != "${args[0]}" ]] && unit=$a; done
+  case ${args[0]} in
+    cat)       has "$unit" "$MOCK_UNITS" ;;
+    is-active) [[ ${args[1]} == --quiet ]] && unit=${args[2]}
+               if has "$unit" "$MOCK_UNITS"; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    is-enabled) has "$unit" "$MOCK_UNITS" && echo enabled || { echo disabled; exit 1; } ;;
+    show)      [[ $* == *MainPID* ]] && echo 1234; [[ $* == *ActiveEnter* ]] && echo "Thu 2026-12-03 10:00:00 UTC"; [[ $* == *NRestarts* ]] && echo 0; exit 0 ;;
+    --failed)  exit 0 ;;
+    *)         exit 0 ;;
+  esac ;;
+timedatectl)
+  case "$*" in
+    "show -p Timezone --value")        echo "Europe/Belgrade" ;;
+    "show -p NTPSynchronized --value") echo "yes" ;;
+    list-timezones)                    printf '%s\n' Europe/Belgrade Europe/Ljubljana UTC ;;
+    *)                                 echo "      Time zone: Europe/Belgrade (CET, +0100)"; echo "System clock synchronized: yes" ;;
+  esac ;;
+# ---------------------------------------------------------------- mreža
+ip)
+  case "$*" in
+    "-o link show")            echo "1: lo: <LOOPBACK,UP> mtu 65536"; echo "2: ens192: <BROADCAST,UP> mtu 1500" ;;
+    "route show default"*)     echo "default via 10.20.30.1 dev ens192 proto static" ;;
+    "-o -4 addr show dev"*)    echo "2: ens192    inet 10.20.30.40/24 brd 10.20.30.255 scope global ens192" ;;
+    "-o -4 addr show scope global") echo "2: ens192    inet 10.20.30.40/24 brd 10.20.30.255 scope global ens192" ;;
+    *)                         echo "ens192  UP  10.20.30.40/24" ;;
+  esac ;;
+nmcli)
+  case "$*" in
+    "-g GENERAL.CONNECTION device show"*) echo "ens192" ;;
+    "-g connection.uuid connection show"*) echo "5fb06bd0-0bb0-7ffb-45f1-d6edd65f3e03" ;;
+    "-g ipv4.method connection show"*)     echo "manual" ;;
+    "-g ipv4.addresses connection show"*)  echo "10.20.30.40/24" ;;
+    "-g ipv4.gateway connection show"*)    echo "10.20.30.1" ;;
+    "-g ipv4.dns connection show"*)        echo "10.20.1.10,10.20.1.11" ;;
+    "-g ipv4.dns-search connection show"*) echo "lab.local" ;;
+    "-g UUID,FILENAME connection show")    echo "5fb06bd0-0bb0-7ffb-45f1-d6edd65f3e03:${MOCK_NM_FILE:-/nema}" ;;
+    "-g NAME connection show")             echo "ens192" ;;
+    *)                                     echo "NAME    UUID                                  TYPE      DEVICE"; echo "ens192  5fb06bd0-0bb0-7ffb-45f1-d6edd65f3e03  ethernet  ens192" ;;
+  esac ;;
+getent)
+  case $1 in hosts|ahosts) echo "192.0.2.10 $2" ;; group) echo "${2}:x:10:${MOCK_ADMINS:-}" ;; *) exit 2 ;; esac ;;
+timeout) exit 0 ;;   # tcp_ok: "server je dostupan"
+# ---------------------------------------------------------------- bezbednost
+firewall-cmd)
+  [[ ${MOCK_FW:-none} == firewalld ]] || exit 252
+  case $1 in --state) echo running ;; --query-port*) exit 1 ;; *) exit 0 ;; esac ;;
+ufw)
+  [[ ${MOCK_FW:-none} == ufw ]] && { [[ $1 == status ]] && echo "Status: active"; exit 0; }
+  [[ $1 == status ]] && echo "Status: inactive"; exit 0 ;;
+getenforce) echo "${MOCK_SELINUX:-Disabled}" ;;
+*) exit 0 ;;
+esac
