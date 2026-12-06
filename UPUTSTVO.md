@@ -260,10 +260,15 @@ Ne menja ništa. Prikazuje prepoznati OS, **profil i šta nedostaje** (open-vm-t
 - na mašini iz templejta obično samo napiše „Svi osnovni paketi su već instalirani“
 
 ### 5. Promena hostname-a
-- pita za novo ime (slova, brojevi, crtica)
-- `hostnamectl set-hostname`, ispravka `127.0.1.1` u `/etc/hosts`
+`hostnamectl` menja samo `/etc/hostname`. Ako `/etc/hosts` ostane sa starim imenom, novo ime se ne razrešava lokalno: `sudo` zna da visi ili da javlja „unable to resolve host“, a programi pucaju na neočekivane načine. Zato korak radi sve odjednom:
+- pita za novo kratko ime i **domen za FQDN** (predlog: `hostname -d` ili prvi `search` domen iz `/etc/resolv.conf`; prazno = bez domena)
+- `hostnamectl set-hostname <ime>` i `--pretty <ime>`
+- `/etc/hosts`: red `127.0.1.1  <ime>.<domen> <ime>`
+- ako se staro ime pojavljuje i u **drugim redovima** `/etc/hosts` (npr. `10.x.x.x staro.domen staro`), ponudi zamenu; komentari se ne diraju
 - kaže cloud-init-u da ne vraća staro ime posle reboot-a (`preserve_hostname: true`)
 - bekap `/etc/hosts` i `/etc/hostname`
+- **provera**: da se novo ime razrešava (`getent hosts`), da `hostname -f` vraća FQDN, i **gde je još ostalo staro ime** (`/etc/mailname`, Postfix, Zabbix, `/etc/motd`, `/etc/issue`...); to se samo prijavljuje, a za Zabbix uputi na korak 8
+- napomena: programi i sesije koji već rade (i trenutna SSH sesija, prompt, `$SESSION_MANAGER`) vide staro ime dok se ne odjaviš, pa je najbolje uraditi reboot na kraju (korak 15)
 
 ### 6. Identitet klona: SSH ključevi i machine-id
 Svi klonovi imaju iste ključeve kao templejt, a to se mora promeniti.

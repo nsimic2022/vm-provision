@@ -896,28 +896,74 @@ fix_dpkg() {
 step_update_start() { pkg_update_all; }
 step_update_end()   { pkg_update_all; }
 
+# Fajlovi u kojima često ostane staro ime mašine (samo se prijavljuju – ne menjaju se sami)
+HOSTNAME_SCAN=(/etc/hosts /etc/mailname /etc/postfix/main.cf /etc/zabbix/zabbix_agent2.conf
+               /etc/zabbix/zabbix_agent2.d /etc/motd /etc/issue /etc/sysconfig/network)
+
 step_hostname() {
-  local cur new
+  local cur new dom def_dom fqdn line f hits
   cur=$(hostname)
-  dim "Trenutni hostname: $cur"
-  new=$(ask_req "Novi hostname" "$(getvar NEW_HOSTNAME)" "npr. srv-app01") || return 1
+  section "Trenutno ime"
+  hostnamectl 2>/dev/null | grep -iE 'hostname' || dim "  $cur"
+  new=$(ask_req "Novi hostname (kratko ime)" "$(getvar NEW_HOSTNAME)" "npr. srv-app01") || return 1
   [[ $new =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || { err "Neispravan hostname (slova, brojevi, crtica)"; return 1; }
-  confirm "Promeniti hostname '$cur' → '$new'?" || return 1
-  setvar NEW_HOSTNAME "$new"
+  # domen za FQDN: zapamćen → hostname -d → prvi search domen iz resolv.conf
+  def_dom=$(getvar NEW_DOMAIN)
+  [[ -z $def_dom ]] && def_dom=$(hostname -d 2>/dev/null)
+  [[ -z $def_dom ]] && def_dom=$(awk '$1=="search"{print $2; exit}' /etc/resolv.conf 2>/dev/null)
+  dom=$(ask "Domen za FQDN (opciono, prazno = bez domena)" "$def_dom" "npr. domen.local") || return 1
+  [[ -z $dom || $dom =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { err "Neispravan domen"; return 1; }
+  fqdn=$new; [[ -n $dom ]] && fqdn="$new.$dom"
+  line="127.0.1.1	${dom:+$fqdn }$new"
+  box "Staro ime:  $cur" "Novo ime:   $new" "FQDN:       $fqdn" "/etc/hosts: $line"
+  confirm "Promeniti hostname?" || return 1
+  setvar NEW_HOSTNAME "$new"; setvar NEW_DOMAIN "$dom"
+
   section "Bekap i promena hostname-a"
   backup_file /etc/hosts
   backup_file /etc/hostname
+  # hostnamectl menja SAMO /etc/hostname – /etc/hosts mora ručno, inače se novo ime ne razrešava lokalno
+  # (sudo zna da visi ili javlja "unable to resolve host")
   run "hostnamectl set-hostname $new" hostnamectl set-hostname "$new" || return 1
+  run "hostnamectl --pretty (isto ime)" hostnamectl set-hostname --pretty "$new"
   if grep -q '^127\.0\.1\.1' /etc/hosts; then
-    run_sh "/etc/hosts → 127.0.1.1 $new" "sed -i 's/^127\.0\.1\.1.*/127.0.1.1\t$new/' /etc/hosts"
+    run_sh "/etc/hosts → $line" "sed -i 's/^127\.0\.1\.1.*/$line/' /etc/hosts"
   else
-    run_sh "/etc/hosts → 127.0.1.1 $new" "printf '127.0.1.1\t%s\n' '$new' >> /etc/hosts"
+    run_sh "/etc/hosts → $line" "printf '%s\n' '$line' >> /etc/hosts"
+  fi
+  # staro ime i u ostalim redovima /etc/hosts (npr. RHEL: "10.x.x.x  staro.domen staro")
+  if [[ $cur != "$new" ]] && grep -v '^127\.0\.1\.1' /etc/hosts | grep -v '^\s*#' | grep -qw "$cur"; then
+    warn "Staro ime '$cur' postoji i u drugim redovima /etc/hosts:"
+    grep -v '^127\.0\.1\.1' /etc/hosts | grep -v '^\s*#' | grep -w "$cur" | sed 's/^/    /'
+    confirm "Zameniti '$cur' sa '$new' i u tim redovima?" && \
+      run_sh "/etc/hosts: $cur → $new" "sed -i -E '/^127\.0\.1\.1/!{/^[[:space:]]*#/!s/(^|[[:space:].])$cur([[:space:].]|\$)/\1$new\2/g}' /etc/hosts"
   fi
   # da cloud-init ne vrati stari hostname posle reboot-a
   if [[ -d /etc/cloud/cloud.cfg.d ]]; then
     run_sh "cloud-init: preserve_hostname: true" \
       "echo 'preserve_hostname: true' > /etc/cloud/cloud.cfg.d/99-vm-provision-hostname.cfg"
   fi
+
+  section "Provera"
+  [[ $DRY_RUN == 1 ]] && return 0
+  hostnamectl 2>/dev/null | grep -iE 'hostname'
+  if getent hosts "$new" | grep -q .; then ok "Novo ime se razrešava lokalno: $(getent hosts "$new" | head -1 | xargs)"
+  else err "'$new' se NE razrešava (proveri /etc/hosts) – sudo može da visi"; fi
+  [[ -n $dom ]] && { [[ $(hostname -f 2>/dev/null) == "$fqdn" ]] && ok "FQDN: $fqdn" || warn "hostname -f vraća '$(hostname -f 2>/dev/null)', a očekivano je '$fqdn'"; }
+  # gde je još ostalo staro ime – samo prijava
+  if [[ $cur != "$new" ]]; then
+    hits=""
+    for f in "${HOSTNAME_SCAN[@]}"; do
+      [[ -e $f ]] || continue
+      hits+=$(grep -rlw -- "$cur" "$f" 2>/dev/null | grep -v '^/etc/hosts$')$'\n'
+    done
+    hits=$(sed '/^$/d' <<<"$hits")
+    if [[ -n $hits ]]; then
+      warn "Staro ime '$cur' je ostalo u:"; sed 's/^/    /' <<<"$hits"
+      grep -q zabbix <<<"$hits" && dim "    → Zabbix: korak $(step_no step_zabbix) (Hostname=)"
+    else ok "Staro ime '$cur' nije nađeno u drugim konfiguracijama"; fi
+  fi
+  warn "Programi i sesije koje već rade (uključujući ovu) i dalje vide staro ime – odjavi se i ponovo uloguj, a najbolje reboot na kraju (korak $(step_no step_final))."
   ok "Hostname je sada: $(hostname)"
 }
 
