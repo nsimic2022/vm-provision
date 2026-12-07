@@ -1,4 +1,4 @@
-# vm-provision – post-deployment provisioning multi-OS Linux servers
+# vm-provision – Multi-OS Linux Server Provisioning
 
 VM-PROVISION is an interactive TUI (Terminal User Interface) tool written in Bash (powered by gum) for fast, safe, and standardized post-deployment provisioning of Ubuntu and RHEL-based Linux servers.
 Designed for both virtual machines cloned from vCenter templates and fresh bare-metal/clean installations, it automates critical setup steps—from clone identity reset and LVM storage expansion to network configuration with auto-rollback protection, as well as Zabbix and Cynet agent deployment and diagnostics.
