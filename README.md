@@ -1,4 +1,4 @@
-# vm-provision – priprema multi-OS Linux servera
+# VM-PROVISION – priprema multi-OS Linux servera
 
 📖 **Detaljno uputstvo: [UPUTSTVO.md](UPUTSTVO.md)** (otvara se i iz menija skripte: „? Uputstvo“)
 ⚡ **Brzi start (jedna strana): [BRZI-START.md](BRZI-START.md)** · 📝 **Izmene: [CHANGELOG.md](CHANGELOG.md)**
