@@ -360,7 +360,7 @@ pkg_update_all() {
     section "Priprema (sshd folder, dpkg)"
     export DEBIAN_FRONTEND=noninteractive
     ensure_sshd_rundir
-    fix_dpkg
+    fix_dpkg || return 1
     section "APT update / upgrade / autoremove"
     run "apt update"     apt-get update || return 1
     run "apt upgrade"    apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade || return 1
@@ -1170,6 +1170,17 @@ step_identity() {
       "rm -f /etc/machine-id /var/lib/dbus/machine-id && systemd-machine-id-setup && ln -sf /etc/machine-id /var/lib/dbus/machine-id" || return 1
     ok "Novi machine-id: $(cat /etc/machine-id)"
   fi
+  # iSCSI initiator ime mora biti jedinstveno (Ubuntu server ima open-iscsi; dupli IQN = problemi na deljenom storage-u)
+  if [[ -f /etc/iscsi/initiatorname.iscsi ]] && command -v iscsi-iname >/dev/null; then
+    dim "  iSCSI: $(grep -h '^InitiatorName' /etc/iscsi/initiatorname.iscsi)"
+    if confirm "Generisati novo iSCSI initiator ime (klonovi ne smeju imati isto)?"; then
+      backup_file /etc/iscsi/initiatorname.iscsi
+      run_sh "Novo iSCSI initiator ime" "echo \"InitiatorName=\$(iscsi-iname)\" > /etc/iscsi/initiatorname.iscsi"
+      systemctl is-active --quiet iscsid && run "Restart iscsid" systemctl restart iscsid
+    fi
+  fi
+  # seme za generator slučajnih brojeva iz templejta ne treba deliti
+  [[ -f /var/lib/systemd/random-seed ]] && run "Novo random-seed (posle reboot-a)" rm -f /var/lib/systemd/random-seed
   return 0
 }
 
@@ -2038,6 +2049,16 @@ step_user_rename() {
   run "usermod -l $new $old"          usermod -l "$new" "$old" || return 1
   run "usermod -d /home/$new -m"      usermod -d "/home/$new" -m "$new" || return 1
   getent group "$old" >/dev/null && run "groupmod -n $new $old" groupmod -n "$new" "$old"
+  # ostala mesta gde se pominje ime usera (usermod -l ih ne menja svuda)
+  local f
+  for f in /etc/subuid /etc/subgid; do
+    if [[ -f $f ]] && grep -q "^$old:" "$f"; then backup_file "$f"; run_sh "$f: $old → $new" "sed -i 's/^$old:/$new:/' '$f'"; fi
+  done
+  for f in /var/spool/cron/crontabs/$old /var/spool/cron/$old; do
+    [[ -f $f ]] && run "crontab: $old → $new" mv "$f" "${f%/*}/$new"
+  done
+  [[ -f /var/mail/$old ]] && run "mail spool: $old → $new" mv "/var/mail/$old" "/var/mail/$new"
+  [[ $OS_FAMILY == rhel ]] && command -v restorecon >/dev/null && run "SELinux: restorecon /home/$new" restorecon -R "/home/$new"
 
   # Admin pravo: grupe se nasleđuju sa preimenovanjem (isti UID), a sudo/wheel se dodaje
   # i eksplicitno – da novi user sigurno ima admin pravo pre nego što se obriše privremeni admin
@@ -2346,7 +2367,7 @@ step_final() {
   rep="/root/vm-provision-report-$(hostname)-$(date +%Y%m%d-%H%M).txt"
   {
     echo "=== VM PROVISION IZVEŠTAJ  $(ts) ==="
-    echo "OS: $OS_NAME"
+    echo "OS: $OS_NAME   vm-provision: $(script_version)"
     echo "Hostname: $(hostname)   Domen: $(getvar DOMAIN)   User: ${nu:-?}"
     echo; printf '%s\n' "${REPORT[@]}"
     echo; echo "--- IP ---";      ip -br a; ip route
@@ -2386,7 +2407,7 @@ step_final() {
 status_bar() {
   local ip; ip=$(ip -o -4 addr show scope global | awk '{print $4}' | xargs)
   gum style --border double --border-foreground "$C_MAIN" --padding "0 2" \
-    "$(gum style --bold --foreground "$C_MAIN" "VM PROVISION – priprema Linux servera · $OS_NAME")" \
+    "$(gum style --bold --foreground "$C_MAIN" "VM PROVISION – priprema Linux servera · $OS_NAME")   verzija: $(script_version)" \
     "host: $(hostname)   user: ${SUDO_USER:-root}   ip: ${ip:-?}   domen: $(getvar DOMAIN)" \
     "profil: $(profile_name)" \
     "$([[ $DRY_RUN == 1 ]] && echo '*** DRY-RUN – ništa se ne menja ***')"
@@ -2534,6 +2555,12 @@ usage() {
   echo; for i in "${!STEPS[@]}"; do printf '  %2d. %s\n' $((i+1)) "${STEPS[$i]#*|}"; done
 }
 
+# Verzija skripte: git commit (ako je kloniran repo), inače datum fajla
+script_version() {
+  local d; d=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+  git -C "$d" log -1 --format='%h %cs' 2>/dev/null || date -r "$(readlink -f "$0" 2>/dev/null || echo "$0")" '+%F' 2>/dev/null || echo "?"
+}
+
 # Testovi učitavaju samo funkcije (tests/run-tests.sh)
 [[ ${VMPROV_SOURCE_ONLY:-0} == 1 ]] && return 0
 
@@ -2555,6 +2582,12 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 mkdir -p "$STATE_DIR"; touch "$LOG_FILE"; chmod 600 "$LOG_FILE"
+exec 9>"$STATE_DIR/.lock"
+if ! flock -n 9; then
+  echo "vm-provision je već pokrenut u drugoj sesiji (zaključano: $STATE_DIR/.lock). Završi tu sesiju pa pokušaj ponovo."
+  exit 1
+fi
+log "===== START vm-provision $(script_version) (user: ${SUDO_USER:-root}, dry-run: $DRY_RUN) ====="
 detect_os
 detect_profile
 temp_user >/dev/null

@@ -1,6 +1,7 @@
 # vm-provision – priprema multi-OS Linux servera
 
 📖 **Detaljno uputstvo: [UPUTSTVO.md](UPUTSTVO.md)** (otvara se i iz menija skripte: „? Uputstvo“)
+⚡ **Brzi start (jedna strana): [BRZI-START.md](BRZI-START.md)** · 📝 **Izmene: [CHANGELOG.md](CHANGELOG.md)**
 
 TUI skripta (bash + [gum](https://github.com/charmbracelet/gum)) za pripremu **Linux servera na više distribucija**: mašine klonirane iz vCenter templejta ili sistema podignutog od nule.
 Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao podrazumevane i pamti šta je urađeno (✓).
@@ -23,7 +24,7 @@ Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao po
 | 3 | Update – početni (`apt` / `dnf` upgrade + autoremove) |
 | 4 | Osnovni paketi koji nedostaju: open-vm-tools, LVM, growpart, chrony... (za sistem od nule) |
 | 5 | Hostname (+ `/etc/hosts`, cloud-init) |
-| 6 | Nove SSH host ključeve (poređenje staro/novo) + novi `machine-id` |
+| 6 | Identitet klona: nove SSH host ključeve (poređenje staro/novo), novi `machine-id`, iSCSI initiator, random-seed |
 | 7 | Diskovi i storage – meni: proširenje (growpart/LVM), nov disk u postojeći ili nov LVM, label, fstab preko UUID-a, SMB/NFS mount, Samba/NFS share |
 | 8 | Zabbix agent2 – instalacija (**izbor verzije 8.0 … 5.0, i tačna verzija**), **zamena verzije ili deinstalacija** postojećeg agenta, popravka pogrešnog repoa, `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
 | 9 | Cynet – instalacija / deinstalacija, sa diska **ili CD-ROM-a / ISO-a**, domeni se čitaju iz podfoldera |
@@ -65,3 +66,15 @@ bash tests/run-tests.sh          # 15 verzija OS-a (+5 „od nule“), svi korac
 | `/var/log/vm-provision.log` | log svih komandi |
 | `/root/vm-provision-backup/<datum>/` | bekapovi (netplan / NetworkManager, fstab, hosts, chrony, zabbix, sudoers, SSH .pub) |
 | `/root/vm-provision-report-<host>-<datum>.txt` | završni izveštaj |
+
+## Sadržaj repozitorijuma
+
+| Fajl / folder | Šta je |
+|---------------|--------|
+| `vm-provision.sh` | skripta (jedan fajl) |
+| `UPUTSTVO.md` | detaljno uputstvo |
+| `BRZI-START.md` | kratko uputstvo na jednoj strani |
+| `CHANGELOG.md` | šta je menjano i kada |
+| `tests/run-tests.sh` | automatski testovi |
+| `tests/os-release/` | `/etc/os-release` za svaku podržanu verziju OS-a |
+| `tests/mock/` | simulirane sistemske komande za testove |

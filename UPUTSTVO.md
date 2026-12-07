@@ -2,6 +2,8 @@
 
 Uputstvo za pripremu Linux servera, korak po korak: i mašine **klonirane iz vCenter templejta** i sistema **podignutog od nule**.
 
+> Kratka verzija na jednoj strani: [BRZI-START.md](BRZI-START.md) · Šta je novo: [CHANGELOG.md](CHANGELOG.md)
+
 **Podržani sistemi** (skripta ih sama prepoznaje):
 
 | Familija | Verzije | Paketi | Mreža | SSH servis | Admin grupa | Firewall | NTP |
@@ -36,6 +38,7 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 12. [Rešavanje problema](#12-rešavanje-problema)
 13. [Podešavanja na vrhu skripte](#13-podešavanja-na-vrhu-skripte)
 14. [Testovi](#14-testovi)
+15. [Poznata ograničenja i preporuke](#15-poznata-ograničenja-i-preporuke)
 
 ---
 
@@ -194,7 +197,8 @@ sudo vm-provision --list        # lista koraka
 
 **Glavni meni**
 
-- U zaglavlju: OS, hostname, user, IP, Cynet domen i **profil** (iz templejta / čist sistem).
+- U zaglavlju: OS, **verzija skripte** (git commit i datum), hostname, user, IP, Cynet domen i **profil** (iz templejta / čist sistem).
+- Skripta ne može da radi u dve sesije istovremeno (zaključavanje); druga sesija dobije poruku i izađe.
 - `✓ 03. ...` – korak je urađen, `○ 04. ...` – nije urađen. Kursor stoji na prvom neurađenom.
 - **▶ Pokreni sve preostale korake redom** – za svaki neurađen korak pita „Pokreni / Preskoči / Stani“.
 - **↺ Resetuj status koraka** – skida ✓ sa koraka koje izabereš (na primer da bi ih ponovio u režimu „Pokreni sve“).
@@ -284,6 +288,10 @@ Posle ovoga tvoj SSH klijent prijavljuje „REMOTE HOST IDENTIFICATION HAS CHANG
 
 **machine-id** – pravi novi `/etc/machine-id`, jer klonovi ne smeju imati isti.
 
+**iSCSI initiator ime** – ako postoji `/etc/iscsi/initiatorname.iscsi` (Ubuntu server ima open-iscsi), ponudi novo ime (`iscsi-iname`). Dva klona sa istim IQN-om prave probleme na deljenom storage-u.
+
+**random-seed** – briše `/var/lib/systemd/random-seed` iz templejta; novo seme se pravi pri sledećem boot-u.
+
 ### 7. Diskovi i storage
 Ima svoj podmeni, opisan u [poglavlju 7](#7-korak-7--diskovi-i-storage).
 
@@ -357,6 +365,7 @@ id noviuser; ls -la /home                     # provera
 - preskakanje
 
 Ostalo:
+- ažurira i mesta koja `usermod -l` ne menja svuda: `/etc/subuid`, `/etc/subgid`, crontab (`/var/spool/cron/...`) i mail spool (`/var/mail/...`); na RHEL-u `restorecon -R /home/<novi>` (SELinux)
 - ispravlja `/etc/sudoers.d` fajlove u kojima se pominje stari user (uz proveru sa `visudo`)
 - postavlja lozinku; unosi se dva puta i nigde se ne upisuje
 - ako je stari user ulogovan, ponudi da ugasi njegove sesije
@@ -632,6 +641,9 @@ Skripta je već vratila stari fstab. Proveri `lsblk -f` i `blkid`, pa pokušaj p
 **Korak 14: „ne može da obriše samog sebe“**
 Odjavi se, uloguj se kao novi user, pa: `sudo vm-provision --step 14`.
 
+**„vm-provision je već pokrenut u drugoj sesiji“**
+Skripta je zaključana dok radi (`/var/lib/vm-provision/.lock`). Završi drugu sesiju. Ako je druga sesija pukla (npr. prekid SSH-a), zaključavanje nestaje samo kad se taj proces završi: `ps aux | grep vm-provision`.
+
 **Treba pogledati šta se tačno izvršilo**
 U meniju „☰ Prikaži log“, ili `less +G /var/log/vm-provision.log`.
 
@@ -676,3 +688,14 @@ Kako rade:
 - svaki korak se izvršava u **dry-run** režimu: ništa se ne menja, a proverava se da je izabrana prava komanda za tu distribuciju (npr. `dnf` umesto `apt`, `nmcli` umesto netplan-a, `sshd` umesto `ssh`, `wheel` umesto `sudo`, tačan Zabbix URL) i da nijedan korak ne pukne niti zaglavi
 
 Testovi **ne zamenjuju** probu na pravom klonu: ne proveravaju stvarno ponašanje vCenter-a, diskova, mreže, Cynet-a i servisa.
+
+---
+
+## 15. Poznata ograničenja i preporuke
+
+- **Cynet na klonovima.** Ako je Cynet instaliran **u samom templejtu**, svi klonovi mogu imati isti identitet Cynet agenta, pa se u Cynet konzoli vide kao ista mašina. Preporuka: Cynet ne instalirati u templejt, već na svakom klonu (korak 9), ili proveriti sa Cynet podrškom kako se agent priprema za kloniranje (golden image).
+- **sysdig i noviji kerneli.** Cynet koristi sysdig, čiji kernel modul (DKMS) mora da podržava kernel koji radi. Na Ubuntu sa HWE kernelom (npr. 7.0 na 24.04) modul ume da ne prođe. Za servere sa Cynet-om je sigurniji GA kernel (na 24.04: `linux-generic`) ili verzija koju Cynet zvanično podržava.
+- **Zabbix verzija.** Agent mora biti iste ili starije verzije od Zabbix servera/proxy-ja. Stare verzije (5.0, 6.x) često nemaju pakete za najnovije OS-ove (Ubuntu 26.04, RHEL 10); skripta to proveri pre instalacije.
+- **`gum` iz Charm repozitorijuma.** Za meni se instalira `gum` iz spoljnog (Charm) repozitorijuma, koji ostaje dodat u sistem (`/etc/apt/sources.list.d/charm.list` ili `/etc/yum.repos.d/charm.repo`). Ako to nije poželjno, posle pripreme se repo može ukloniti, a `gum` ostaje instaliran.
+- **Testovi su simulacija.** Automatski testovi proveravaju logiku za 15 verzija OS-a, ali ne i stvarno ponašanje vCenter-a, diskova, mreže, Cynet-a i servisa. Novu verziju skripte prvo probaj sa `--dry-run`, pa na probnom klonu.
+- **Templejt se ne priprema ovom skriptom.** Skripta priprema klonove i nove sisteme. Na samom templejtu ne pokreći korake (status bi se preneo na klonove); ako se to desi: `rm -rf /var/lib/vm-provision`.
