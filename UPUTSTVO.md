@@ -181,6 +181,9 @@ Korak 15      završna provera + izveštaj + reboot
 
 ## 5. Rad sa menijem
 
+![Glavni meni](docs/glavni-meni.png)
+
+
 ```bash
 sudo vm-provision               # glavni meni
 sudo vm-provision --step 8      # odmah korak 8

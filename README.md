@@ -4,6 +4,10 @@
 ⚡ **Brzi start (jedna strana): [BRZI-START.md](BRZI-START.md)** · 📝 **Izmene: [CHANGELOG.md](CHANGELOG.md)**
 
 TUI skripta (bash + [gum](https://github.com/charmbracelet/gum)) za pripremu **Linux servera na više distribucija**: mašine klonirane iz vCenter templejta ili sistema podignutog od nule.
+
+![Glavni meni vm-provision](docs/glavni-meni.png)
+
+*Glavni meni (koraci sa ✓ urađeni, ○ preostali; dole dijagnostika, ažuriranje, zatvaranje templejta, uklanjanje).*
 Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao podrazumevane i pamti šta je urađeno (✓).
 
 ## Podržani sistemi (prepoznaju se automatski)
