@@ -359,24 +359,12 @@ Zatim prikaže trenutne vrednosti iz `zabbix_agent2.conf` i iz `zabbix_agent2.d/
 - **sa CD-a**: folder domena se prvo kopira u `/root/cynet-install/<domen>`, jer je CD samo za čitanje, pa se installer pokreće iz kopije; posle instalacije ponudi odmontiranje i izbacivanje CD-a (zatim u vCenter-u isključi ISO)
 - `cy_uninstall.sh` se **nikad** ne bira kao installer
 - deinstalacija: `cy_uninstall.sh` iz istog domena; ako ga nema, uklanjanje Cynet paketa (`apt purge` / `dnf remove`). Na kraju proveri da nema ni servisa ni paketa.
-- **pre instalacije**:
-  - **provera kernela i sysdig-a** (vidi dole)
-  - **provera dostupnosti Cynet servera** na portu 443: adrese iz `CYNET_HOSTS` (podrazumevano `cdn.cynet.com`, `sav.cynet.com`) **i adrese pročitane iz `CynetEPSArguments.txt` izabranog domena**. Ide preko proxy-ja ako je podešen. Ako adrese nisu dostupne, pita da li da nastavi.
-- posle instalacije: provera `cyservice` (status, broj restartova), ponovo kernel/sysdig, i `vmtoolsd`
-- „Ništa – samo provera“ (kad je Cynet već instaliran) radi proveru servera i kernela/sysdig-a
-
-**Kernel i sysdig (Cynet).** Cynet koristi sysdig, čiji kernel modul (DKMS) mora da se izgradi za kernel koji radi. Skripta prikaže:
-- kernel i da li je GA ili noviji HWE (Ubuntu)
-- da li su instalirani kernel headers
-- sysdig pakete i DKMS status
-- da li je modul učitan i da li je dpkg ostao nedovršen
-
-Ako modul nije izgrađen, nudi:
-- instalaciju kernel headers-a
-- **ponovnu izgradnju** (`dkms autoinstall` + `dpkg --configure -a`)
-- prikaz DKMS loga
-- na Ubuntu 22.04/24.04 sa HWE kernelom: **prelazak na GA kernel**: `linux-generic`, uklanjanje HWE meta paketa i GA kernel kao podrazumevani u GRUB-u (bekap `/etc/default/grub`). HWE kernel ostaje kao rezerva u GRUB meniju, a reboot je potreban.
+- **pre instalacije**: **provera dostupnosti Cynet servera** na portu 443 — adrese iz `CYNET_HOSTS` (podrazumevano `cdn.cynet.com`, `sav.cynet.com`) **i adrese iz `CynetEPSArguments.txt` izabranog domena**, preko proxy-ja ako je podešen. Ako nisu dostupne, pita da li da nastavi.
+- posle instalacije: provera da `cyservice` radi (active) i da je u autostartu (enabled), plus `vmtoolsd`
+- „Ništa – samo provera“ (kad je Cynet već instaliran): proveri da `cyservice` radi i da je enabled; ako ne radi, ponudi `enable --now`
 - upozorava ako hostname još nije promenjen ili nema interneta
+
+> **Napomena o sysdig/kernel modulu:** Cynet koristi sysdig. Ako kernel modul (DKMS) ne može da se izgradi za aktuelni kernel, Cynet sam pređe na eBPF ili skine odgovarajući drajver — zato skripta oko toga ništa ne proverava ni ne popravlja; bitno je samo da `cyservice` radi. Ako Cynet ipak prijavi problem sa drajverom, to se rešava sa Cynet podrškom (odgovarajući kernel ili novija verzija agenta).
 
 ### 10. User – preimenovanje ili nov user
 **Preimenovanje usera iz templejta** (podrazumevan je `ubuntu`), istim komandama kao ručno:
@@ -406,7 +394,7 @@ Ostalo:
 Isto kao korak 3. Pokreće se dok je mašina još na staroj mreži.
 
 ### 12. Provera servisa
-Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže status, autostart, PID i od kada servis radi, plus dodatne podatke (verzije, broj restartova Cynet-a, `ssh.socket`). Za servis koji ne radi ponudi `enable --now` i prikaže poslednje linije loga. Na kraju ponovi proveru Zabbix-a i, ako postoji sysdig, proveru kernela/sysdig-a. Za detaljnu proveru agenata: meni „✚ Dijagnostika agenata“ ili `sudo vm-provision --diag`.
+Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže status, autostart, PID i od kada servis radi, plus dodatne podatke (verzije, broj restartova Cynet-a, `ssh.socket`). Za servis koji ne radi ponudi `enable --now` i prikaže poslednje linije loga. Na kraju ponovi proveru Zabbix-a. Za detaljnu proveru agenata: meni „✚ Dijagnostika agenata“ ili `sudo vm-provision --diag`.
 
 ### 13. Mreža (netplan / NetworkManager)
 Opisano u [poglavlju 8](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollback).
@@ -426,7 +414,6 @@ Proverava:
 - fstab (`findmnt --verify`) i da su svi diskovi iz fstab-a montirani
 - default rutu, gateway, DNS i internet
 - da je vreme sinhronizovano (NTP)
-- ako postoji sysdig: da je DKMS modul izgrađen za kernel koji radi
 - ako je Cynet instaliran: da su Cynet serveri dostupni
 - servise i da nema servisa u stanju „failed“
 - da nema rollback-a mreže na čekanju i da nije potreban reboot
@@ -642,7 +629,7 @@ Proveri da li su NTP serveri dostupni (UDP 123) i šta kaže `chronyc sources -v
 Skoro uvek znači da je dodat Zabbix repo za **drugu verziju Ubuntu-a** (npr. `zabbix-release_..._ubuntu20.04` na 24.04). Provera: `grep -r zabbix /etc/apt/sources.list.d/` – na kraju reda mora biti codename ove mašine (`noble` za 24.04, `jammy` za 22.04, `focal` za 20.04). Rešenje: korak 8 → „Instaliraj drugu verziju“ (ili nova instalacija); skripta ukloni pogrešan repo i doda pravi. **Ne instaliraj ručno `libssl1.1`** sa starijeg Ubuntu-a – nema bezbednosnih ispravki.
 
 **sysdig (Cynet) – „Bad return status for module build“ (DKMS)**
-sysdig ne može da izgradi kernel modul za kernel koji radi (npr. noviji HWE kernel). To nije samo kozmetika: `dpkg` ostaje sa nedovršenim paketom i blokira `apt`. **Ne uklanjaj sysdig** (Cynet ga koristi). Proveri `linux-headers-$(uname -r)` i `/var/lib/dkms/scap/*/build/make.log`. Ako ta verzija sysdig-a ne podržava kernel, rešenje je kernel koji Cynet podržava (npr. GA umesto HWE) ili novija verzija Cynet/sysdig paketa (Cynet podrška). Skripta u koraku update-a prepozna ovaj slučaj i pita da li da nastavi.
+Kernel modul se nije izgradio za aktuelni kernel. Obično nije problem: Cynet pređe na eBPF ili sam skine drajver — bitno je da `cyservice` radi (`systemctl status cyservice`). **Ne uklanjaj sysdig** (Cynet ga koristi). Ako je `dpkg` ostao sa nedovršenim paketom i blokira `apt`, pokreni `sudo dpkg --configure -a` i `sudo apt -f install`. Ako Cynet prijavi problem sa drajverom, reši sa Cynet podrškom (odgovarajući kernel ili novija verzija agenta).
 
 **Zabbix agent ne može da se instalira**
 Za novu verziju OS-a Zabbix ponekad kasni sa paketima. Proveri da li postoji paket za tvoju verziju na `repo.zabbix.com`, izaberi drugu Zabbix verziju (7.0 LTS) ili instaliraj iz repozitorijuma distribucije.
@@ -731,7 +718,7 @@ Testovi **ne zamenjuju** probu na pravom klonu: ne proveravaju stvarno ponašanj
 
 - **Cynet na klonovima.** Cynet se instalira na svakom klonu, iz domen foldera templejta (`/root/auto/<domen>`) ili sa ISO-a (npr. kad treba novija verzija), pa svaki klon dobija svoj identitet. Cynet agent ne treba instalirati u sam templejt pre kloniranja.
 - **Cynet adrese.** `cdn.cynet.com` i `sav.cynet.com` (`CYNET_HOSTS`) nisu zvanično objavljen spisak i mogu se promeniti. Zato skripta proverava i adrese iz `CynetEPSArguments.txt`, a dijagnostika (poglavlje 16) pokazuje **sa kim agent stvarno razgovara**. Ako se adrese promene, dopuni `CYNET_HOSTS` na vrhu skripte.
-- **sysdig i noviji kerneli.** Cynet koristi sysdig, čiji kernel modul (DKMS) mora da podržava kernel koji radi. Na Ubuntu sa HWE kernelom (npr. 7.0 na 24.04) modul ume da ne prođe. Za servere sa Cynet-om je sigurniji GA kernel (na 24.04: `linux-generic`) ili verzija koju Cynet zvanično podržava.
+- **sysdig i noviji kerneli.** Cynet koristi sysdig. Na novijem (HWE) kernelu kernel modul ume da se ne izgradi, ali Cynet tada koristi eBPF ili skine drugi drajver, pa `cyservice` i dalje radi. Skripta se oko toga ne petlja. Ako Cynet prijavi problem sa drajverom, reši sa njihovom podrškom (odgovarajući kernel ili novija verzija agenta).
 - **Zabbix verzija.** Agent mora biti iste ili starije verzije od Zabbix servera/proxy-ja. Stare verzije (5.0, 6.x) često nemaju pakete za najnovije OS-ove (Ubuntu 26.04, RHEL 10); skripta to proveri pre instalacije.
 - **`gum` iz Charm repozitorijuma.** Za meni se instalira `gum` iz spoljnog (Charm) repozitorijuma, koji ostaje dodat u sistem (`/etc/apt/sources.list.d/charm.list` ili `/etc/yum.repos.d/charm.repo`). Ako to nije poželjno, posle pripreme se repo može ukloniti, a `gum` ostaje instaliran.
 - **Testovi su simulacija.** Automatski testovi proveravaju logiku za 15 verzija OS-a, ali ne i stvarno ponašanje vCenter-a, diskova, mreže, Cynet-a i servisa. Novu verziju skripte prvo probaj sa `--dry-run`, pa na probnom klonu.
@@ -751,7 +738,6 @@ Meni „✚ Dijagnostika agenata“ ili `sudo vm-provision --diag`. Ništa ne me
 | **sa kim agent stvarno razgovara** | `ss -tnp` za proces `cyservice` i njegove procese → IP:port (i ime, ako postoji reverse DNS) |
 | adrese iz konfiguracije | imena servera iz konfiguracionih fajlova u folderu Cynet programa (iz `ExecStart` servisa) + `CYNET_HOSTS` |
 | DNS i 443 | `dig` (ili `getent`) + veza na 443 (preko proxy-ja ako je podešen) |
-| kernel/sysdig | kao u koraku 9 |
 
 Ako nema uspostavljenih konekcija, a DNS i 443 rade, proveri status mašine u **Cynet konzoli (Endpoints)**.
 
@@ -774,7 +760,6 @@ journalctl -u cyservice -b -p warning --no-pager | tail -20
 ss -tnp | grep -i cy                       # sa kim razgovara (IP:port)
 dig +short cdn.cynet.com                   # ili: getent hosts cdn.cynet.com
 curl -sS -o /dev/null -w '%{http_code}\n' https://cdn.cynet.com   # bilo koji HTTP kod = server dostupan
-lsmod | grep -E 'scap|sysdig'; dkms status
 
 # Zabbix agent2
 systemctl status zabbix-agent2

@@ -2,6 +2,9 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-07 (4)
+- **Cynet pojednostavljen:** izbačena provera/popravka kernela i sysdig DKMS modula iz toka (pravila lažne alarme, npr. `landscape-common` prepoznat kao sysdig). Sada: nema Cynet → instaliraj; ima → proveri da `cyservice` radi (active) i da je u autostartu (enabled), i ponudi pokretanje. Cynet sam rešava drajver (kernel modul ili eBPF).
+
 ## 2026-12-07 (3)
 - **Uklanjanje vm-provision-a** (meni ✖ ili `--remove`): briše skriptu, link, status, log, bekapove, izveštaje, Cynet kopiju, gum + Charm repo i bash istoriju; preimenuje fajlove koji ostaju (cloud-init, NTP); ne dira podešavanja; čisti istoriju i radi reboot
 - Izveštaj, Cynet kopija i bekapovi dobili promenljive putanje (`VMPROV_REPORT_DIR`, `VMPROV_CYNET_COPY_DIR`) – testovi više ne pišu u `/root`

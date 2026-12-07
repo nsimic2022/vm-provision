@@ -965,8 +965,6 @@ step_base() {
 # Adrese koje Cynet agent mora da dosegne (443). Dopuni po potrebi.
 # Uz ove, proveravaju se i adrese nađene u CynetEPSArguments.txt izabranog domena.
 CYNET_HOSTS=(cdn.cynet.com sav.cynet.com)
-# sysdig/scap/falco kao ceo deo imena paketa (razdvojeno -/_ ili na kraju), da "landscape" ne upada
-CY_SYSDIG_RE='(^|[-_])(sysdig|scap|falco)([-_]|$)'
 
 # host[:port] → da li odgovara (DNS + TCP; preko proxy-ja ako je podešen)
 host_reachable() {
@@ -1008,102 +1006,6 @@ cy_net_check() {  # cy_net_check [putanja do CynetEPSArguments.txt]
   return $bad
 }
 
-# GA (osnovni) kernel po verziji Ubuntu-a; noviji kernel = HWE
-ubuntu_ga_kernel() { case $OS_VER in 20.04) echo 5.4 ;; 22.04) echo 5.15 ;; 24.04) echo 6.8 ;; 26.04) echo 7.0 ;; esac; }
-kernel_is_hwe() {
-  [[ $OS_FAMILY == debian ]] || return 1
-  local ga run; ga=$(ubuntu_ga_kernel); run=$(uname -r | cut -d. -f1,2)
-  [[ -n $ga && $run != "$ga" ]]
-}
-kernel_headers_ok() { [[ -d /lib/modules/$(uname -r)/build ]]; }
-sysdig_dkms_line() { command -v dkms >/dev/null && dkms status 2>/dev/null | grep -iE 'scap|sysdig|falco'; }
-sysdig_module_loaded() { lsmod 2>/dev/null | grep -qE '^(scap|sysdig_probe|falco)\b'; }
-
-# Kernel + sysdig (Cynet) – sve provere i ponuđena rešenja
-cy_kernel_check() {
-  local kr ga flavor dk pkgs hdr mod broken act
-  section "Kernel i sysdig (Cynet)"
-  kr=$(uname -r); ga=$(ubuntu_ga_kernel)
-  flavor="—"; [[ $OS_FAMILY == debian ]] && { kernel_is_hwe && flavor="HWE (noviji od GA $ga)" || flavor="GA"; }
-  pkgs=$(pkg_find "$CY_SYSDIG_RE")
-  dk=$(sysdig_dkms_line)
-  kernel_headers_ok && hdr="da" || hdr="NE"
-  sysdig_module_loaded && mod="da" || mod="ne"
-  broken=""; [[ $OS_FAMILY == debian ]] && broken=$(dpkg --audit 2>/dev/null | grep -iE "$CY_SYSDIG_RE")
-  box "Kernel:           $kr  ($flavor)" \
-      "Kernel headers:   $hdr" \
-      "sysdig paketi:    ${pkgs:-nema}" \
-      "DKMS:             ${dk:-nema podataka}" \
-      "Modul učitan:     $mod" \
-      "dpkg nedovršeno:  ${broken:+DA – $broken}${broken:-ne}"
-  [[ -z $pkgs ]] && { ok "sysdig nije zasebno instaliran – Cynet sam rešava drajver (kernel modul ili eBPF)."; return 0; }
-
-  # sve u redu?
-  if [[ -z $broken && $hdr == da ]] && grep -q "$kr" <<<"$dk" && grep -qi installed <<<"$dk"; then
-    ok "sysdig DKMS modul je izgrađen za $kr"; return 0
-  fi
-dim "  DKMS kernel modul nije izgrađen za kernel $kr. To obično NIJE problem: Cynet/sysdig u tom"
-  dim "  slučaju sam pređe na eBPF ili skine odgovarajući drajver. Popravka ispod je opciona –"
-  dim "  koristi je samo ako Cynet prijavljuje problem sa drajverom."
-  local lg; lg=$(ls -1t /var/lib/dkms/{scap,sysdig}/*/build/make.log 2>/dev/null | head -1)
-  [[ -n $lg ]] && dim "  DKMS log: $lg"
-  while true; do
-    local -a kopts=()
-    [[ $hdr == NE ]] && kopts+=("Instaliraj kernel headers za $kr")
-    kopts+=("Ponovo izgradi DKMS modul za $kr (+ dovrši dpkg)")
-    kernel_is_hwe && [[ $OS_VER == 22.04 || $OS_VER == 24.04 ]] && kopts+=("Pređi na GA kernel ($ga) – podrazumevani pri boot-u")
-    kopts+=("Prikaži DKMS log" "Ništa – nastavi")
-    act=$(choose "Kernel modul za sysdig (opciono – Cynet radi i preko eBPF-a)" "${kopts[@]}") || return 1
-    case $act in
-      "Instaliraj kernel headers"*)
-        if [[ $OS_FAMILY == debian ]]; then pkg_install "linux-headers-$kr" && hdr=da
-        else pkg_install "kernel-devel-$kr" && hdr=da; fi ;;
-      "Ponovo izgradi"*)
-        if ! command -v dkms >/dev/null; then
-          warn "dkms nije instaliran (bez njega se modul ne može izgraditi)"
-          confirm "Instalirati dkms$([[ $hdr == NE ]] && echo ' i kernel headers')?" || continue
-          pkg_install dkms || return 1
-          [[ $hdr == NE ]] && { pkg_install "$([[ $OS_FAMILY == debian ]] && echo "linux-headers-$kr" || echo "kernel-devel-$kr")" && hdr=da; }
-          command -v dkms >/dev/null || { err "dkms i dalje nije dostupan"; continue; }
-        fi
-        run_sh "Brisanje starih crash izveštaja" "rm -f /var/crash/*.crash"
-        run "dkms autoinstall -k $kr" dkms autoinstall -k "$kr"
-        [[ $OS_FAMILY == debian ]] && run "dpkg --configure -a" dpkg --configure -a
-        [[ $DRY_RUN == 1 ]] && return 0
-        dk=$(sysdig_dkms_line); echo "$dk"
-        grep -q "$kr" <<<"$dk" && grep -qi installed <<<"$dk" && { ok "DKMS modul izgrađen"; run "modprobe scap" modprobe scap; return 0; }
-        err "Izgradnja i dalje ne prolazi – ova verzija sysdig-a verovatno ne podržava kernel $kr" ;;
-      "Pređi na GA"*) kernel_switch_ga && return 0 ;;
-      "Prikaži DKMS log"*) tail -n 40 "$(ls -1t /var/lib/dkms/{scap,sysdig}/*/build/make.log 2>/dev/null | head -1)" 2>/dev/null || dim "  nema loga" ;;
-      *) return 0 ;;
-    esac
-  done
-}
-
-# Ubuntu: instaliraj GA kernel, ukloni HWE meta paket (nema više automatskog prelaska na HWE),
-# i postavi GA kernel kao podrazumevani u GRUB-u. HWE kernel ostaje instaliran kao rezerva.
-kernel_switch_ga() {
-  local ga meta_hwe gaver entry
-  ga=$(ubuntu_ga_kernel); meta_hwe="linux-generic-hwe-$OS_VER"
-  box "Prelazak na GA kernel $ga (Ubuntu $OS_VER)" \
-      "1. apt install linux-generic (GA kernel + headers)" \
-      "2. apt remove $meta_hwe (bez automatskog prelaska na HWE)" \
-      "3. GRUB: podrazumevani kernel = najnoviji $ga" \
-      "4. reboot (na kraju)  – HWE kernel ostaje kao rezerva u GRUB meniju"
-  confirm "Nastaviti?" || return 1
-  pkg_install linux-generic || return 1
-  pkg_installed "$meta_hwe" && run "apt remove $meta_hwe" apt-get -y remove "$meta_hwe"
-  if [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – GRUB se ne menja"; return 0; fi
-  gaver=$(ls -1 /boot/vmlinuz-"$ga".* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)
-  [[ -n $gaver ]] || { err "GA kernel $ga nije nađen u /boot"; return 1; }
-  entry="Advanced options for Ubuntu>Ubuntu, with Linux $gaver"
-  backup_file /etc/default/grub
-  run_sh "GRUB_DEFAULT → $gaver" "sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$entry\"|' /etc/default/grub"
-  run "update-grub" update-grub || return 1
-  run "linux-headers-$gaver" apt-get install -y "linux-headers-$gaver"
-  ok "Posle reboot-a radi kernel $gaver. Proveri: uname -r, pa ponovo korak $(step_no step_cynet) (provera)."
-  warn "Reboot je potreban – ponuđen je u koraku $(step_no step_final), ili odmah: systemctl reboot"
-}
 
 # ============================ ZATVARANJE TEMPLEJTA (seal) =======================
 # Radi se SAMO na templejt mašini, pre gašenja i pretvaranja u templejt u vCenter-u.
@@ -1266,7 +1168,6 @@ diag_cynet() {
     else err "$h – DNS ne razrešava"; fi
   done
   dim "  Napomena: ako nema konekcija, a DNS i 443 rade, proveri status agenta u Cynet konzoli (Endpoints)."
-  [[ -n $(pkg_find "$CY_SYSDIG_RE") ]] && cy_kernel_check
   dim "  Detaljna provera agenata (konekcije, DNS, greške): meni → ✚ Dijagnostika agenata, ili: sudo vm-provision --diag"
   return 0
 }
@@ -2417,7 +2318,9 @@ step_cynet() {
         "Deinstaliraj pa instaliraj ponovo (izbor domena)" \
         "Instaliraj ponovo preko postojeće") || return 1
     case $act in
-      Ništa*)        cy_net_check "$(find_auto_dir_quiet >/dev/null 2>&1; ls "$AUTO_DIR"/"$(getvar DOMAIN)"/CynetEPSArguments.txt 2>/dev/null)"; cy_kernel_check; return 0 ;;
+      Ništa*)        svc_check cyservice
+                     svc_ok cyservice || { confirm "cyservice ne radi – pokrenuti (enable --now)?" && run "enable --now cyservice" systemctl enable --now cyservice; }
+                     return 0 ;;
       "Deinstaliraj") cy_uninstall; return ;;
       Deinstaliraj*) cy_uninstall || return 1 ;;
       *)             : ;;
@@ -2458,7 +2361,6 @@ step_cynet() {
     run "chmod +x $CY_RUN" chmod +x "$inst"
   fi
 
-  cy_kernel_check
   cy_net_check "$dir/CynetEPSArguments.txt" || confirm "Cynet serveri nisu dostupni. Nastaviti instalaciju ipak?" || return 1
 
   if [[ -z $(getvar NEW_HOSTNAME) ]]; then
@@ -2477,7 +2379,6 @@ step_cynet() {
   [[ $DRY_RUN == 1 ]] && return 0
   svc_check cyservice || { err "cyservice nije aktivan"; return 1; }
   setvar CYNET_STATE "installed"
-  cy_kernel_check
   svc_check vmtoolsd
 }
 
@@ -2610,7 +2511,6 @@ step_services() {
   for s in "${SERVICES[@]}"; do svc_check "$s"; done
   section "Zabbix agent"
   if svc_exists zabbix-agent2; then info "Zabbix:"; zbx_verify; fi
-  [[ -n $(pkg_find "$CY_SYSDIG_RE") ]] && cy_kernel_check
   if [[ -n $(systemctl --failed --no-legend) ]]; then warn "Failed jedinice:"; systemctl --failed --no-pager; fi
   for s in "${failed[@]}"; do
     svc_exists "$s" || continue

@@ -41,7 +41,7 @@ Tasteri: ↑↓ izbor · Enter potvrda · ←→ Da/Ne · Space označi (više s
 | 6 | SSH ključevi, machine-id, iSCSI | obavezno na svakom klonu |
 | 7 | Diskovi | A = povećan disk · B = nov disk u postojeći LVM · C = nov LVM |
 | 8 | Zabbix | Server= (passive), ServerActive= po potrebi, Hostname= |
-| 9 | Cynet | domen iz `/root/auto` ili ISO; pre instalacije proveri Cynet servere (443) i kernel/sysdig |
+| 9 | Cynet | domen iz `/root/auto` ili ISO; proveri Cynet servere (443); posle instalacije da `cyservice` radi (active + enabled) |
 | 10 | User | `ubuntu` → novo ime + sudo |
 | 11–12 | Update, servisi | |
 | 13 | Mreža | auto-rollback → vCenter: novi VLAN → login na novu IP → „Radi – OTKAŽI rollback“ |
@@ -67,7 +67,7 @@ Isti meni; skripta prepozna „čist sistem“ i:
 | „Nema interneta“, a apt/dnf radi | provera prati apt/dnf proxy i izvore; vidi poruku (DNS / veza / proxy) |
 | Posle promene mreže nema veze | VLAN u vCenter-u? Za 10 min se stara mreža vraća sama |
 | Cynet ISO se ne vidi | vCenter: CD/DVD → **Connected** → „Ponovo proveri“ |
-| sysdig (Cynet) DKMS greška | ne uklanjaj sysdig; korak 9 → „Ništa – samo provera“: headers, ponovna izgradnja ili GA kernel |
+| sysdig (Cynet) DKMS greška | obično nije problem (Cynet koristi eBPF); ne uklanjaj sysdig; bitno je da `cyservice` radi |
 | Da li Cynet / Zabbix agent stvarno radi? | `sudo vm-provision --diag` (status, greške, sa kim agent razgovara, DNS, 443 / 10050 / 10051) |
 | „vm-provision je već pokrenut“ | završi drugu sesiju (zaključavanje sprečava dva istovremena pokretanja) |
 
