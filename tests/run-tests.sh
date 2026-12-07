@@ -207,10 +207,10 @@ EOF
 
   # ---- 7) Kernel i sysdig: DKMS nije izgrađen → ponovna izgradnja
   out="$W/cy_kernel.out"
-  printf '%s\t%s\n' '!sysdig \(Cynet\) – šta' 'Ponovo izgradi' 'sysdig \(Cynet\) – šta' 'Ništa' > "$W/ans_k"
+  printf '%s\t%s\n' '!Kernel modul za sysdig' 'Ponovo izgradi' 'Kernel modul za sysdig' 'Ništa' > "$W/ans_k"
   GUM_ANSWERS="$W/ans_k" MOCK_INSTALLED="$MOCK_INSTALLED sysdig" MOCK_DKMS="scap/8.0.0: added" \
     /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; cy_kernel_check' _ "$SCRIPT" > "$out" 2>&1 </dev/null
-  expect "Kernel/sysdig: prepoznat neizgrađen modul" 'sysdig DKMS modul NIJE izgrađen' "$out"
+  expect "Kernel/sysdig: modul nije izgrađen (eBPF napomena)" 'sam pređe na eBPF' "$out"
   expect "Kernel/sysdig: dkms autoinstall"          '$ dkms autoinstall -k'          "$out"
   grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Kernel/sysdig – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
 

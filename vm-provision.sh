@@ -965,6 +965,8 @@ step_base() {
 # Adrese koje Cynet agent mora da dosegne (443). Dopuni po potrebi.
 # Uz ove, proveravaju se i adrese nađene u CynetEPSArguments.txt izabranog domena.
 CYNET_HOSTS=(cdn.cynet.com sav.cynet.com)
+# sysdig/scap/falco kao ceo deo imena paketa (razdvojeno -/_ ili na kraju), da "landscape" ne upada
+CY_SYSDIG_RE='(^|[-_])(sysdig|scap|falco)([-_]|$)'
 
 # host[:port] → da li odgovara (DNS + TCP; preko proxy-ja ako je podešen)
 host_reachable() {
@@ -1023,38 +1025,47 @@ cy_kernel_check() {
   section "Kernel i sysdig (Cynet)"
   kr=$(uname -r); ga=$(ubuntu_ga_kernel)
   flavor="—"; [[ $OS_FAMILY == debian ]] && { kernel_is_hwe && flavor="HWE (noviji od GA $ga)" || flavor="GA"; }
-  pkgs=$(pkg_find 'sysdig|scap|falco')
+  pkgs=$(pkg_find "$CY_SYSDIG_RE")
   dk=$(sysdig_dkms_line)
   kernel_headers_ok && hdr="da" || hdr="NE"
   sysdig_module_loaded && mod="da" || mod="ne"
-  broken=""; [[ $OS_FAMILY == debian ]] && broken=$(dpkg --audit 2>/dev/null | grep -iE 'sysdig|scap|falco')
+  broken=""; [[ $OS_FAMILY == debian ]] && broken=$(dpkg --audit 2>/dev/null | grep -iE "$CY_SYSDIG_RE")
   box "Kernel:           $kr  ($flavor)" \
       "Kernel headers:   $hdr" \
       "sysdig paketi:    ${pkgs:-nema}" \
       "DKMS:             ${dk:-nema podataka}" \
       "Modul učitan:     $mod" \
       "dpkg nedovršeno:  ${broken:+DA – $broken}${broken:-ne}"
-  [[ -z $pkgs ]] && { dim "  sysdig nije instaliran – ništa za proveru (Cynet ga instalira sam)"; kernel_is_hwe && warn "HWE kernel: ako Cynet instalira sysdig, njegov DKMS modul možda neće proći (poznat problem sa novijim kernelima)."; return 0; }
+  [[ -z $pkgs ]] && { ok "sysdig nije zasebno instaliran – Cynet sam rešava drajver (kernel modul ili eBPF)."; return 0; }
 
   # sve u redu?
   if [[ -z $broken && $hdr == da ]] && grep -q "$kr" <<<"$dk" && grep -qi installed <<<"$dk"; then
     ok "sysdig DKMS modul je izgrađen za $kr"; return 0
   fi
-  warn "sysdig DKMS modul NIJE izgrađen za kernel $kr – Cynet može raditi bez kernel modula (umanjena zaštita)."
+dim "  DKMS kernel modul nije izgrađen za kernel $kr. To obično NIJE problem: Cynet/sysdig u tom"
+  dim "  slučaju sam pređe na eBPF ili skine odgovarajući drajver. Popravka ispod je opciona –"
+  dim "  koristi je samo ako Cynet prijavljuje problem sa drajverom."
   local lg; lg=$(ls -1t /var/lib/dkms/{scap,sysdig}/*/build/make.log 2>/dev/null | head -1)
-  [[ -n $lg ]] && dim "  log: $lg"
+  [[ -n $lg ]] && dim "  DKMS log: $lg"
   while true; do
     local -a kopts=()
     [[ $hdr == NE ]] && kopts+=("Instaliraj kernel headers za $kr")
     kopts+=("Ponovo izgradi DKMS modul za $kr (+ dovrši dpkg)")
     kernel_is_hwe && [[ $OS_VER == 22.04 || $OS_VER == 24.04 ]] && kopts+=("Pređi na GA kernel ($ga) – podrazumevani pri boot-u")
     kopts+=("Prikaži DKMS log" "Ništa – nastavi")
-    act=$(choose "sysdig (Cynet) – šta radiš?" "${kopts[@]}") || return 1
+    act=$(choose "Kernel modul za sysdig (opciono – Cynet radi i preko eBPF-a)" "${kopts[@]}") || return 1
     case $act in
       "Instaliraj kernel headers"*)
         if [[ $OS_FAMILY == debian ]]; then pkg_install "linux-headers-$kr" && hdr=da
         else pkg_install "kernel-devel-$kr" && hdr=da; fi ;;
       "Ponovo izgradi"*)
+        if ! command -v dkms >/dev/null; then
+          warn "dkms nije instaliran (bez njega se modul ne može izgraditi)"
+          confirm "Instalirati dkms$([[ $hdr == NE ]] && echo ' i kernel headers')?" || continue
+          pkg_install dkms || return 1
+          [[ $hdr == NE ]] && { pkg_install "$([[ $OS_FAMILY == debian ]] && echo "linux-headers-$kr" || echo "kernel-devel-$kr")" && hdr=da; }
+          command -v dkms >/dev/null || { err "dkms i dalje nije dostupan"; continue; }
+        fi
         run_sh "Brisanje starih crash izveštaja" "rm -f /var/crash/*.crash"
         run "dkms autoinstall -k $kr" dkms autoinstall -k "$kr"
         [[ $OS_FAMILY == debian ]] && run "dpkg --configure -a" dpkg --configure -a
@@ -1255,7 +1266,7 @@ diag_cynet() {
     else err "$h – DNS ne razrešava"; fi
   done
   dim "  Napomena: ako nema konekcija, a DNS i 443 rade, proveri status agenta u Cynet konzoli (Endpoints)."
-  [[ -n $(pkg_find 'sysdig|scap|falco') ]] && cy_kernel_check
+  [[ -n $(pkg_find "$CY_SYSDIG_RE") ]] && cy_kernel_check
   dim "  Detaljna provera agenata (konekcije, DNS, greške): meni → ✚ Dijagnostika agenata, ili: sudo vm-provision --diag"
   return 0
 }
@@ -2599,7 +2610,7 @@ step_services() {
   for s in "${SERVICES[@]}"; do svc_check "$s"; done
   section "Zabbix agent"
   if svc_exists zabbix-agent2; then info "Zabbix:"; zbx_verify; fi
-  [[ -n $(pkg_find 'sysdig|scap|falco') ]] && cy_kernel_check
+  [[ -n $(pkg_find "$CY_SYSDIG_RE") ]] && cy_kernel_check
   if [[ -n $(systemctl --failed --no-legend) ]]; then warn "Failed jedinice:"; systemctl --failed --no-pager; fi
   for s in "${failed[@]}"; do
     svc_exists "$s" || continue
@@ -2851,9 +2862,7 @@ step_final() {
   chk "Nema failed servisa" bash -c '[[ -z $(systemctl --failed --no-legend) ]]'
   chk "Netplan rollback nije na čekanju" bash -c "! systemctl is-active --quiet $ROLLBACK_UNIT.timer"
   chk "Vreme sinhronizovano (NTP)" ntp_synced
-  if [[ -n $(pkg_find 'sysdig|scap|falco') ]]; then
-    chk "sysdig (Cynet) DKMS modul za kernel $(uname -r)" bash -c "dkms status 2>/dev/null | grep -iE 'scap|sysdig' | grep '$(uname -r)' | grep -qi installed"
-  fi
+  # sysdig DKMS modul se NE proverava kao uslov: Cynet radi i preko eBPF-a kad kernel modul nije izgrađen
   if cy_installed; then chk "Cynet serveri dostupni (${CYNET_HOSTS[*]})" cy_net_check; fi
   chk "Reboot nije potreban" no_reboot_required
 
