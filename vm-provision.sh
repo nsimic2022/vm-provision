@@ -1534,7 +1534,12 @@ step_hostname() {
   def_dom=$(getvar NEW_DOMAIN)
   [[ -z $def_dom ]] && def_dom=$(hostname -d 2>/dev/null)
   [[ -z $def_dom ]] && def_dom=$(awk '$1=="search"{print $2; exit}' /etc/resolv.conf 2>/dev/null)
-  dom=$(ask "Domen za FQDN (opciono, prazno = bez domena)" "$def_dom" "npr. domen.local") || return 1
+  # Polje je PRAZNO po pravilu (FQDN se retko upisuje), pa Enter = bez domena, bez greške.
+  # Pronađeni domen se nudi samo kao predlog (hint), ne upisuje se u polje.
+  def_dom=$(tr -d '[:space:]' <<<"$def_dom"); def_dom=${def_dom#.}; def_dom=${def_dom%.}
+  [[ $def_dom =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || def_dom=""
+  dom=$(ask "Domen za FQDN (opciono, Enter = bez domena)" "" "${def_dom:-npr. domen.local}") || return 1
+  dom=$(tr -d '[:space:]' <<<"$dom"); dom=${dom#.}; dom=${dom%.}
   [[ -z $dom || $dom =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || { err "Neispravan domen"; return 1; }
   fqdn=$new; [[ -n $dom ]] && fqdn="$new.$dom"
   line="127.0.1.1	${dom:+$fqdn }$new"
