@@ -24,7 +24,7 @@ OLD_USER_DEFAULT="${OLD_USER_DEFAULT:-ubuntu}"                # user iz templejt
 TEMP_USER_DEFAULT=""                      # privremeni admin; prazno = user koji je pokrenuo pripremu (pamti se)
 # DNS, search domen i NTP serveri se NE upisuju ovde – čitaju se sa mašine
 # (netplan / NetworkManager konekcija / chrony – svaki templejt ima svoje za lokaciju)
-ZBX_VERSION_DEFAULT="7.4"                 # Zabbix verzija kad se agent instalira (7.4 ili 7.0)
+ZBX_VERSION_DEFAULT="7.4"                 # podrazumevana Zabbix verzija agenta (8.0, 7.4, 7.2, 7.0, 6.4, 6.0, 5.0)
 ZBX_CONF="/etc/zabbix/zabbix_agent2.conf"
 SERVICES=(ssh vmtoolsd zabbix-agent2 cyservice)   # ssh → sshd na RHEL (automatski)
 NETPLAN_DIR="${VMPROV_NETPLAN_DIR:-/etc/netplan}"
@@ -274,14 +274,14 @@ svc_check() {
 # Podržano: Ubuntu 20.04 / 22.04 / 24.04 / 26.04
 #           RHEL 8 / 9 / 10 i kompatibilni (Rocky, AlmaLinux, CentOS Stream, Oracle Linux)
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"   # menja se samo u testovima
-OS_ID=""; OS_VER=""; OS_MAJOR=""; OS_NAME=""; OS_FAMILY=""
+OS_ID=""; OS_VER=""; OS_MAJOR=""; OS_NAME=""; OS_FAMILY=""; OS_CODENAME=""
 PKG=""; SSH_SVC=""; ADMIN_GROUP=""; NET_BACKEND=""
 
 detect_os() {
-  local ID="" VERSION_ID="" ID_LIKE="" PRETTY_NAME="" i
+  local ID="" VERSION_ID="" ID_LIKE="" PRETTY_NAME="" VERSION_CODENAME="" i
   # shellcheck disable=SC1090
   [[ -r $OS_RELEASE_FILE ]] && . "$OS_RELEASE_FILE"
-  OS_ID=${ID,,}; OS_VER=$VERSION_ID; OS_MAJOR=${VERSION_ID%%.*}
+  OS_ID=${ID,,}; OS_VER=$VERSION_ID; OS_MAJOR=${VERSION_ID%%.*}; OS_CODENAME=${VERSION_CODENAME:-}
   OS_NAME=${PRETTY_NAME:-$ID $VERSION_ID}
   case " $OS_ID ${ID_LIKE,,} " in
     *" ubuntu "*|*" debian "*)                                   OS_FAMILY=debian ;;
@@ -533,58 +533,188 @@ step_ntp() {
 }
 
 # ============================ ZABBIX – INSTALACIJA =============================
-ZBX_VERSIONS=("7.4" "7.0 (LTS)")
-zbx_repo_url() {  # zbx_repo_url 7.4|7.0 → URL zabbix-release paketa za ovaj OS
-  local v=$1 base dist
-  if [[ $v == 7.0 ]]; then base="https://repo.zabbix.com/zabbix/$v"; else base="https://repo.zabbix.com/zabbix/$v/release"; fi
+# Verzije koje se nude (najnovija prva). Agent sme biti ISTE ili STARIJE verzije od Zabbix servera/proxy-ja.
+ZBX_VERSIONS=("8.0 (LTS)" "7.4" "7.2" "7.0 (LTS)" "6.4" "6.0 (LTS)" "5.0 (LTS)")
+
+# Raspored na repo.zabbix.com: 7.2+ → /zabbix/X.Y/release/<os>/... ; 7.0 i starije → /zabbix/X.Y/<os>/...
+zbx_new_layout() { local M=${1%%.*} m=${1#*.}; ((M > 7 || (M == 7 && m >= 2))); }
+
+# Mogući URL-ovi zabbix-release paketa za ovaj OS (prvi koji postoji se koristi)
+zbx_repo_candidates() {
+  local v=$1 base dist arch; arch=$(uname -m)
+  base="https://repo.zabbix.com/zabbix/$v"; zbx_new_layout "$v" && base="$base/release"
   if [[ $OS_FAMILY == debian ]]; then
     echo "$base/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_${v}+ubuntu${OS_VER}_all.deb"
   else
     case $OS_ID in
       rocky) dist=rocky ;; almalinux) dist=alma ;; centos) dist=centos ;; ol) dist=oracle ;; *) dist=rhel ;;
     esac
-    if [[ $v == 7.0 ]]; then
-      echo "$base/$dist/$OS_MAJOR/$(uname -m)/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
-    else
+    if zbx_new_layout "$v"; then
       echo "$base/$dist/$OS_MAJOR/noarch/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
+      [[ $dist != rhel ]] && echo "$base/rhel/$OS_MAJOR/noarch/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
+    else
+      echo "$base/$dist/$OS_MAJOR/$arch/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
+      [[ $dist != rhel ]] && echo "$base/rhel/$OS_MAJOR/$arch/zabbix-release-latest-${v}.el${OS_MAJOR}.noarch.rpm"
     fi
+  fi
+  return 0
+}
+url_exists() { command -v curl >/dev/null || return 0; curl -fsIL -m 15 -o /dev/null "$1"; }
+# zbx_repo_url X.Y → prvi postojeći URL; bez provere (--any) vraća prvi kandidat
+zbx_repo_url() {
+  local u
+  if [[ ${2:-} == --any ]]; then zbx_repo_candidates "$1" | head -1; return 0; fi
+  while read -r u; do url_exists "$u" && { echo "$u"; return 0; }; done < <(zbx_repo_candidates "$1")
+  return 1
+}
+
+# Trenutni Zabbix repo na mašini: verzija i (Ubuntu) codename – npr. "7.4 focal"
+zbx_repo_current() {
+  local f l
+  if [[ $OS_FAMILY == debian ]]; then
+    l=$(grep -rhoE 'repo\.zabbix\.com/zabbix/[0-9.]+(/release|/stable)?/ubuntu[^ ]* +[a-z]+' /etc/apt/sources.list.d/ 2>/dev/null | head -1)
+    [[ -n $l ]] && echo "$(sed -E 's#.*zabbix/([0-9.]+).*#\1#' <<<"$l") $(awk '{print $NF}' <<<"$l")"
+    # deb822 (.sources): Suites: noble
+    if [[ -z $l ]]; then
+      for f in /etc/apt/sources.list.d/*zabbix*.sources; do
+        [[ -f $f ]] || continue
+        echo "$(grep -oE 'zabbix/[0-9.]+' "$f" | head -1 | cut -d/ -f2) $(awk '/^Suites:/{print $2; exit}' "$f")"; return 0
+      done
+    fi
+  else
+    rpm -q --qf '%{VERSION}\n' zabbix-release 2>/dev/null | head -1
   fi
 }
 
+# Uklanja zabbix-release (repo) – posle se može dodati druga verzija
+zbx_repo_remove() {
+  if [[ $OS_FAMILY == debian ]]; then
+    pkg_installed zabbix-release && run "Uklanjanje zabbix-release (repo)" apt-get -y purge zabbix-release
+    run_sh "Brisanje zaostalih zabbix apt izvora" "rm -f /etc/apt/sources.list.d/zabbix*.list /etc/apt/sources.list.d/zabbix*.sources"
+    run "apt update" apt-get update
+  else
+    pkg_installed zabbix-release && run "Uklanjanje zabbix-release (repo)" "$PKG" -y remove zabbix-release
+    run "$PKG clean all" "$PKG" clean all
+  fi
+}
+
+# Pamti Server/ServerActive/Hostname pre uklanjanja – nova instalacija dobija podrazumevani conf
+zbx_save_settings() {
+  [[ -f $ZBX_CONF ]] || return 0
+  setvar ZBX_OLD_SERVER "$(zbx_get Server)"
+  setvar ZBX_OLD_SERVERACTIVE "$(zbx_get ServerActive)"
+  setvar ZBX_OLD_HOSTNAME "$(zbx_get Hostname)"
+  backup_file "$ZBX_CONF"
+  ok "Zapamćena podešavanja: Server=$(zbx_get Server)  ServerActive=$(zbx_get ServerActive)  Hostname=$(zbx_get Hostname)"
+}
+
+zbx_uninstall() {
+  local rm_repo
+  section "Deinstalacija zabbix-agent2"
+  box "Instalirano: zabbix-agent2 $(pkg_version zabbix-agent2)" "Repo: $(zbx_repo_current | grep . || echo nepoznat)"
+  confirm "Deinstalirati zabbix-agent2? (konfiguracija ide u bekap)" || return 1
+  zbx_save_settings
+  run "Stop zabbix-agent2" systemctl disable --now zabbix-agent2
+  if [[ $OS_FAMILY == debian ]]; then run "apt purge zabbix-agent2" apt-get -y purge 'zabbix-agent2*' || return 1
+  else run "$PKG remove zabbix-agent2" "$PKG" -y remove 'zabbix-agent2*' || return 1; fi
+  rm_repo=$(choose "Zabbix repozitorijum (zabbix-release)?" "Ukloni i repo" "Zadrži repo") || rm_repo=Zadrži
+  [[ $rm_repo == Ukloni* ]] && zbx_repo_remove
+  [[ $DRY_RUN == 1 ]] && return 0
+  pkg_installed zabbix-agent2 && { err "zabbix-agent2 je i dalje instaliran"; return 1; }
+  ok "zabbix-agent2 deinstaliran (stara konfiguracija je u bekapu: $BACKUP_DIR$ZBX_CONF)"
+}
+
 zbx_install() {
-  local src v url tmp
+  local src v url tmp cur exact pkgspec
   section "Instalacija zabbix-agent2"
-  src=$(choose "zabbix-agent2 nije instaliran. Odakle?" \
-      "Zvanični Zabbix repozitorijum (preporučeno)" \
+  src=$(choose "Odakle instalirati zabbix-agent2?" \
+      "Zvanični Zabbix repozitorijum – izbor verzije (preporučeno)" \
       "Repozitorijum distribucije (često starija verzija)" \
       "Ne instaliraj") || return 1
   [[ $src == Ne* ]] && return 1
   check_internet || confirm "Nema interneta. Nastaviti ipak?" || return 1
+  pkgspec=zabbix-agent2
   if [[ $src == Zvanični* ]]; then
-    v=$(gum choose --header "Zabbix verzija (ista kao server/proxy ili starija)" --selected "$ZBX_VERSION_DEFAULT" "${ZBX_VERSIONS[@]}") || return 1
+    gum style --border rounded --border-foreground "$C_MAIN" --padding "0 2" \
+      "Agent mora biti ISTE ili STARIJE verzije od Zabbix servera / proxy-ja." \
+      "Noviji server radi sa starijim agentima; noviji agent od servera nije podržan."
+    v=$(gum choose --header "Zabbix verzija agenta" --selected "$(getvar ZBX_VERSION | sed 's/^$/'"$ZBX_VERSION_DEFAULT"'/')" \
+        "${ZBX_VERSIONS[@]}" "Druga verzija (unos, npr. 6.2)") || return 1
+    if [[ $v == Druga* ]]; then
+      v=$(ask_req "Zabbix verzija (X.Y)" "" "npr. 6.2") || return 1
+      [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || { err "Format: X.Y (npr. 6.0)"; return 1; }
+    fi
     v=${v%% *}
-    url=$(zbx_repo_url "$v")
-    box "Zabbix $v za $OS_NAME" "$url"
+    exact=$(ask "Tačna verzija agenta (prazno = najnovija u $v, npr. ${v}.48)" "" "${v}.48") || return 1
+    [[ -z $exact || $exact =~ ^$v\.[0-9]+$ ]] || { err "Tačna verzija mora biti u grani $v (npr. $v.48)"; return 1; }
+    if [[ $DRY_RUN == 1 ]]; then url=$(zbx_repo_url "$v" --any)
+    else url=$(zbx_repo_url "$v") || { err "Zabbix $v nema paket za $OS_NAME na repo.zabbix.com – izaberi drugu verziju"; zbx_repo_candidates "$v" | sed 's/^/    probano: /'; return 1; }; fi
+    box "Zabbix $v${exact:+ (tačno $exact)} za $OS_NAME" "$url"
+
+    # postojeći Zabbix repo druge verzije ili za DRUGU verziju OS-a (npr. focal na noble) mora prvo napolje
+    cur=$(zbx_repo_current)
+    if [[ -n $cur ]]; then
+      read -r cv cc <<<"$cur"
+      if [[ $cv != "$v" || ( $OS_FAMILY == debian && -n ${cc:-} && -n $OS_CODENAME && $cc != "$OS_CODENAME" ) ]]; then
+        warn "Postojeći Zabbix repo: $cur  (potreban: $v${OS_CODENAME:+ $OS_CODENAME})"
+        [[ $OS_FAMILY == debian && -n ${cc:-} && $cc != "$OS_CODENAME" ]] && \
+          warn "Repo je za drugu verziju Ubuntu-a ($cc) – njegovi paketi traže biblioteke kojih ovde nema (npr. libssl1.1)"
+        confirm "Ukloniti postojeći Zabbix repo i dodati $v?" || return 1
+        zbx_repo_remove
+      fi
+    fi
+
     if [[ $OS_FAMILY == debian ]]; then
       ensure_pkg curl curl || return 1
       tmp=$(mktemp --suffix=.deb)
-      run "Preuzimanje zabbix-release" curl -fsSL -o "$tmp" "$url" || { err "Nema paketa za ovu verziju Ubuntu-a na repo.zabbix.com"; rm -f "$tmp"; return 1; }
-      run "dpkg -i zabbix-release" dpkg -i "$tmp" || return 1
+      run "Preuzimanje zabbix-release $v" curl -fsSL -o "$tmp" "$url" || { rm -f "$tmp"; return 1; }
+      run "dpkg -i zabbix-release" dpkg -i "$tmp" || { rm -f "$tmp"; return 1; }
       rm -f "$tmp"
       run "apt update" apt-get update || return 1
+      if [[ -n $exact ]]; then
+        local full; full=$(apt-cache madison zabbix-agent2 2>/dev/null | awk -v e="$exact" '$3 ~ "^(1:)?"e"-" {print $3; exit}')
+        [[ -z $full && $DRY_RUN != 1 ]] && { err "Verzija $exact nije u repou. Dostupne:"; apt-cache madison zabbix-agent2 | awk '{print "    "$3}' | head -15; return 1; }
+        pkgspec="zabbix-agent2=${full:-$exact}"
+      fi
     else
       # EPEL ima svoje zabbix pakete – moraju biti isključeni da ne bi bilo mešanja
       if [[ -f /etc/yum.repos.d/epel.repo ]] && ! grep -q '^excludepkgs=.*zabbix' /etc/yum.repos.d/epel.repo; then
         backup_file /etc/yum.repos.d/epel.repo
         run_sh "EPEL: isključi zabbix pakete" "sed -i '/^\[epel\]/a excludepkgs=zabbix*' /etc/yum.repos.d/epel.repo"
       fi
-      run "Instalacija zabbix-release" "$PKG" -y install "$url" || { err "Nema paketa za $OS_ID $OS_MAJOR na repo.zabbix.com"; return 1; }
+      run "Instalacija zabbix-release $v" "$PKG" -y install "$url" || return 1
       run "$PKG clean all" "$PKG" clean all
+      [[ -n $exact ]] && pkgspec="zabbix-agent2-$exact"
     fi
+    setvar ZBX_VERSION "$v"
   fi
-  pkg_install zabbix-agent2 || return 1
+  pkg_install "$pkgspec" || return 1
   run "enable --now zabbix-agent2" systemctl enable --now zabbix-agent2
   ok "zabbix-agent2 $(pkg_version zabbix-agent2) instaliran"
+}
+
+# Agent već postoji (npr. u vCenter templejtu): zadrži / druga verzija / deinstaliraj
+zbx_manage_existing() {
+  local act
+  section "Postojeći zabbix-agent2"
+  box "Instalirano: zabbix-agent2 $(pkg_version zabbix-agent2 || echo '?')" \
+      "Zabbix repo:  $(zbx_repo_current | grep . || echo 'nije nađen')" \
+      "Servis:       $(systemctl is-active zabbix-agent2 2>/dev/null)"
+  act=$(choose "zabbix-agent2 je već instaliran. Šta radiš?" \
+      "Zadrži – samo podesi konfiguraciju" \
+      "Instaliraj drugu verziju (zameni postojeću)" \
+      "Deinstaliraj zabbix-agent2" \
+      "Ništa – preskoči Zabbix") || return 1
+  case $act in
+    Zadrži*)  return 0 ;;
+    Instal*)  zbx_save_settings
+              run "Stop zabbix-agent2" systemctl stop zabbix-agent2
+              if [[ $OS_FAMILY == debian ]]; then run "apt purge zabbix-agent2" apt-get -y purge 'zabbix-agent2*' || return 1
+              else run "$PKG remove zabbix-agent2" "$PKG" -y remove 'zabbix-agent2*' || return 1; fi
+              zbx_install || return 1; return 0 ;;
+    Deinst*)  zbx_uninstall; return 2 ;;
+    *)        return 2 ;;
+  esac
 }
 
 # Passive checks: server se javlja agentu na 10050 – port mora biti otvoren
@@ -886,11 +1016,24 @@ ensure_sshd_rundir() {
 # Ako je ranije pukao apt/dpkg, paketi ostaju napola konfigurisani
 fix_dpkg() {
   [[ $OS_FAMILY == debian ]] || return 0
-  if [[ -n $(dpkg --audit 2>/dev/null) ]]; then
-    warn "dpkg ima nedovršene pakete – popravljam"
-    run "dpkg --configure -a" dpkg --configure -a
-    run "apt -f install" apt-get -y -f install
+  [[ -n $(dpkg --audit 2>/dev/null) ]] || return 0
+  warn "dpkg ima nedovršene pakete – popravljam"
+  run_sh "Brisanje starih crash izveštaja (apport 'File exists')" "rm -f /var/crash/*.crash"
+  run "dpkg --configure -a" dpkg --configure -a
+  run "apt -f install" apt-get -y -f install
+  [[ $DRY_RUN == 1 || -z $(dpkg --audit 2>/dev/null) ]] && return 0
+  warn "I dalje nedovršeni paketi:"; dpkg --audit 2>/dev/null | sed 's/^/    /' | head -10
+  if dpkg --audit 2>/dev/null | grep -qi sysdig; then
+    gum style --border thick --border-foreground "$C_WARN" --padding "1 2" \
+      "sysdig (koristi ga Cynet) ne može da izgradi kernel modul (DKMS) za kernel $(uname -r)." \
+      "NE uklanjaj sysdig – Cynet ga koristi." \
+      "1. linux-headers za ovaj kernel:  apt install linux-headers-$(uname -r)" \
+      "2. log greške:  ls /var/lib/dkms/scap/*/build/make.log" \
+      "3. ako ova verzija sysdig-a ne podržava novi kernel: GA kernel umesto HWE," \
+      "   ili novija verzija Cynet/sysdig paketa (Cynet podrška)"
+    confirm "Nastaviti update uprkos ovome?" || return 1
   fi
+  return 0
 }
 
 step_update_start() { pkg_update_all; }
@@ -1503,13 +1646,22 @@ zbx_hostname() {
 }
 
 step_zabbix() {
-  if [[ ! -f $ZBX_CONF ]] && ! pkg_installed zabbix-agent2; then
+  if pkg_installed zabbix-agent2; then
+    zbx_manage_existing; case $? in 1) return 1 ;; 2) return 0 ;; esac
+  elif [[ ! -f $ZBX_CONF ]]; then
     zbx_install || { warn "zabbix-agent2 nije instaliran – preskačem konfiguraciju"; return 0; }
   fi
   [[ -f $ZBX_CONF || $DRY_RUN == 1 ]] || { err "Nema $ZBX_CONF"; return 1; }
   [[ -f $ZBX_CONF ]] || return 0
   local cur_srv cur_act srv act amode f
   cur_srv=$(zbx_get Server); cur_act=$(zbx_get ServerActive)
+  # posle reinstalacije conf je podrazumevani (127.0.0.1) – ponudi zapamćene vrednosti
+  local old_srv old_act
+  old_srv=$(getvar ZBX_OLD_SERVER); old_act=$(getvar ZBX_OLD_SERVERACTIVE)
+  if [[ $cur_srv =~ ^(127\.0\.0\.1|)$ && -n $old_srv && ! $old_srv =~ ^127\.0\.0\.1 ]]; then
+    cur_srv=$old_srv; info "Server= iz prethodne instalacije: $cur_srv"
+  fi
+  [[ $cur_act =~ ^(127\.0\.0\.1|)$ && -n $old_act && ! $old_act =~ ^127\.0\.0\.1 ]] && cur_act=$old_act
 
   section "Trenutna Zabbix konfiguracija"
   info "Trenutne vrednosti (glavni conf + zabbix_agent2.d):"

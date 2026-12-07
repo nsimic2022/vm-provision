@@ -83,6 +83,8 @@ EOF
     os_supported && echo SUPPORTED=yes || echo SUPPORTED=no
     echo "ZBX74=$(zbx_repo_url 7.4)"
     echo "ZBX70=$(zbx_repo_url 7.0)"
+    echo "ZBX80=$(zbx_repo_url 8.0)"
+    echo "ZBX60=$(zbx_repo_url 6.0)"
   ) > "$W/detect.out" 2>&1
   if [[ $fam == rhel ]]; then
     expect "familija rhel / dnf / sshd / wheel / nm" "OS_FAMILY=rhel PKG=dnf SSH_SVC=sshd ADMIN_GROUP=wheel NET_BACKEND=nm MAJOR=$major" "$W/detect.out"
@@ -97,6 +99,13 @@ EOF
   fi
   expect "verzija je podržana" "SUPPORTED=yes" "$W/detect.out"
   expect "profil: iz templejta" "PROFILE=template" "$W/detect.out"
+  if [[ $fam == rhel ]]; then
+    expect "Zabbix 8.0 URL (release raspored)" "ZBX80=https://repo.zabbix.com/zabbix/8.0/release/" "$W/detect.out"
+    expect "Zabbix 6.0 URL (stari raspored)"   "zabbix-release-latest-6.0.el$major.noarch.rpm" "$W/detect.out"
+  else
+    expect "Zabbix 8.0 URL (release raspored)" "ZBX80=https://repo.zabbix.com/zabbix/8.0/release/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_8.0+ubuntu${ver}_all.deb" "$W/detect.out"
+    expect "Zabbix 6.0 URL (stari raspored)"   "ZBX60=https://repo.zabbix.com/zabbix/6.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_6.0+ubuntu${ver}_all.deb" "$W/detect.out"
+  fi
 
   # ---- 2) svaki korak u DRY-RUN režimu
   local st out rc
@@ -168,6 +177,25 @@ EOF
   fi
   if [[ $fam == rhel ]]; then expect "Zabbix install: paket zabbix-agent2" '$ dnf -y install zabbix-agent2' "$out"
   else expect "Zabbix install: paket zabbix-agent2" 'apt-get install -y zabbix-agent2' "$out"; fi
+
+  # ---- 5) Zabbix VEĆ instaliran (kao u templejtu): deinstalacija i zamena drugom verzijom
+  out="$W/zbx_uninstall.out"
+  printf '%s\t%s\n' 'je već instaliran' 'Deinstaliraj' 'Zabbix repozitorijum' 'Ukloni' > "$W/ans_un"
+  GUM_ANSWERS="$W/ans_un" MOCK_INSTALLED="$MOCK_INSTALLED zabbix-agent2 zabbix-release" \
+    /usr/bin/timeout 20 bash -c 'source "$1"; ZBX_CONF="$2"; detect_os; step_zabbix' _ "$SCRIPT" "$W/zabbix_agent2.conf" > "$out" 2>&1 </dev/null
+  if [[ $fam == rhel ]]; then expect "Zabbix: deinstalacija (dnf remove)" '$ dnf -y remove zabbix-agent2*' "$out"
+  else expect "Zabbix: deinstalacija (apt purge)" '$ apt-get -y purge zabbix-agent2*' "$out"; fi
+  expect "Zabbix: deinstalacija – podešavanja zapamćena" 'Zapamćena podešavanja: Server=127.0.0.1' "$out"
+  expect "Zabbix: deinstalacija – uklonjen repo" 'Uklanjanje zabbix-release' "$out"
+
+  out="$W/zbx_reinstall.out"
+  printf '%s\t%s\n' 'je već instaliran' 'drugu verziju' 'Zabbix verzija agenta' '^6\.0' 'Tačna verzija' '6.0.48' > "$W/ans_re"
+  GUM_ANSWERS="$W/ans_re" MOCK_INSTALLED="$MOCK_INSTALLED zabbix-agent2" \
+    /usr/bin/timeout 20 bash -c 'source "$1"; ZBX_CONF="$2"; detect_os; step_zabbix' _ "$SCRIPT" "$W/zabbix_agent2.conf" > "$out" 2>&1 </dev/null
+  grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Zabbix zamena verzije – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
+  expect "Zabbix: zamena – repo 6.0" '/zabbix/6.0/' "$out"
+  if [[ $fam == rhel ]]; then expect "Zabbix: tačna verzija 6.0.48" '$ dnf -y install zabbix-agent2-6.0.48' "$out"
+  else expect "Zabbix: tačna verzija 6.0.48" 'apt-get install -y zabbix-agent2=6.0.48' "$out"; fi
 
   [[ ${KEEP:-0} == 1 ]] && echo "    (izlazi: $W)" || rm -rf "$W"
 }

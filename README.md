@@ -25,7 +25,7 @@ Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao po
 | 5 | Hostname (+ `/etc/hosts`, cloud-init) |
 | 6 | Nove SSH host ključeve (poređenje staro/novo) + novi `machine-id` |
 | 7 | Diskovi i storage – meni: proširenje (growpart/LVM), nov disk u postojeći ili nov LVM, label, fstab preko UUID-a, SMB/NFS mount, Samba/NFS share |
-| 8 | Zabbix agent2 – **instalacija iz zvaničnog repoa ako ga nema** (7.4 / 7.0 LTS), `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
+| 8 | Zabbix agent2 – instalacija (**izbor verzije 8.0 … 5.0, i tačna verzija**), **zamena verzije ili deinstalacija** postojećeg agenta, popravka pogrešnog repoa, `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
 | 9 | Cynet – instalacija / deinstalacija, sa diska **ili CD-ROM-a / ISO-a**, domeni se čitaju iz podfoldera |
 | 10 | User: preimenovanje usera iz templejta (`usermod -l`, `-d -m`, `groupmod -n`, `chfn`) + admin pravo (`sudo` / `wheel`), ili **nov user sa admin pravom** |
 | 11 | Update – završni |

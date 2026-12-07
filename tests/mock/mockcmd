@@ -69,7 +69,7 @@ dpkg)
 dnf|yum)
   [[ $1 == needs-restarting ]] && exit 0
   exit 0 ;;
-apt-get|apt-config|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
+apt-get|apt-cache|apt-config|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
   exit 0 ;;
 # ---------------------------------------------------------------- systemd
 systemctl)

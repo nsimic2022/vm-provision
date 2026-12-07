@@ -288,10 +288,20 @@ Posle ovoga tvoj SSH klijent prijavljuje „REMOTE HOST IDENTIFICATION HAS CHANG
 Ima svoj podmeni, opisan u [poglavlju 7](#7-korak-7--diskovi-i-storage).
 
 ### 8. Zabbix agent2
-**Ako agent nije instaliran**, skripta ponudi instalaciju:
-- **zvanični Zabbix repozitorijum** (preporučeno), verzija **7.4** ili **7.0 LTS**. Agent ne sme biti noviji od Zabbix servera/proxy-ja.
-  - Ubuntu: `zabbix-release_latest_<verzija>+ubuntu<20.04…26.04>_all.deb` → `dpkg -i` → `apt install zabbix-agent2`
-  - RHEL: `zabbix-release-latest-<verzija>.el<8|9|10>.noarch.rpm` (za rhel/rocky/alma/centos) → `dnf install zabbix-agent2`; ako postoji EPEL, u njemu se isključe zabbix paketi (`excludepkgs=zabbix*`), da se verzije ne mešaju
+**Ako je agent već instaliran** (npr. u vCenter templejtu), prikaže verziju, Zabbix repo i stanje servisa i pita:
+- **Zadrži** – samo se podešava konfiguracija (dole)
+- **Instaliraj drugu verziju** – zapamti `Server=`/`ServerActive=`/`Hostname=`, napravi bekap conf-a, ukloni agenta i instalira izabranu verziju; zapamćene vrednosti se nude u konfiguraciji
+- **Deinstaliraj** – bekap conf-a, `apt purge` / `dnf remove`, po izboru i uklanjanje Zabbix repoa (`zabbix-release`)
+- **Ništa** – preskače Zabbix
+
+**Instalacija** (agent ne postoji ili se menja verzija):
+- **zvanični Zabbix repozitorijum** (preporučeno), izbor verzije: **8.0 LTS, 7.4, 7.2, 7.0 LTS, 6.4, 6.0 LTS, 5.0 LTS** ili unos druge (X.Y)
+- po želji **tačna verzija** agenta, npr. `6.0.48` (prazno = najnovija u toj grani)
+- **Agent mora biti iste ili starije verzije od Zabbix servera/proxy-ja.** Noviji server radi sa starijim agentima, a agent noviji od servera nije podržan. Verzija se zato bira prema serveru/proxy-ju, a ne prema mašini: ista verzija važi za sve mašine koje rade sa tim serverom.
+- skripta pre instalacije proveri da za izabranu verziju **postoji paket za ovaj OS** (npr. stare verzije nemaju pakete za Ubuntu 26.04 ili RHEL 10) i javi ako ne postoji
+- **postojeći Zabbix repo druge verzije, ili za drugu verziju OS-a** (npr. repo za Ubuntu 20.04 „focal“ na Ubuntu 24.04 „noble“) skripta prepozna i ponudi da ga zameni. Takav pogrešan repo je čest uzrok greške `zabbix-agent2 : Depends: libssl1.1`: paketi za 20.04 traže biblioteku koje na 24.04 nema.
+  - Ubuntu: `zabbix-release_latest_<verzija>+ubuntu<20.04…26.04>_all.deb` (verzija OS-a se uzima sa mašine) → `dpkg -i` → `apt install zabbix-agent2`
+  - RHEL: `zabbix-release-latest-<verzija>.el<8|9|10>.noarch.rpm` (rhel/rocky/alma/centos) → `dnf install zabbix-agent2`; ako postoji EPEL, u njemu se isključe zabbix paketi (`excludepkgs=zabbix*`)
 - ili **repozitorijum distribucije** (obično starija verzija)
 - posle instalacije: `systemctl enable --now zabbix-agent2`, pa se nastavlja konfiguracija
 
@@ -584,6 +594,12 @@ grep -hE '^(baseurl|mirrorlist|metalink)' /etc/yum.repos.d/*.repo
 **Vreme nije sinhronizovano**
 Proveri da li su NTP serveri dostupni (UDP 123) i šta kaže `chronyc sources -v` (ili `timedatectl timesync-status`). Ako je sat jako pomeren, `chronyc makestep` ga odmah ispravi.
 
+**Zabbix: `Depends: libssl1.1` / „nema kandidata“**
+Skoro uvek znači da je dodat Zabbix repo za **drugu verziju Ubuntu-a** (npr. `zabbix-release_..._ubuntu20.04` na 24.04). Provera: `grep -r zabbix /etc/apt/sources.list.d/` – na kraju reda mora biti codename ove mašine (`noble` za 24.04, `jammy` za 22.04, `focal` za 20.04). Rešenje: korak 8 → „Instaliraj drugu verziju“ (ili nova instalacija); skripta ukloni pogrešan repo i doda pravi. **Ne instaliraj ručno `libssl1.1`** sa starijeg Ubuntu-a – nema bezbednosnih ispravki.
+
+**sysdig (Cynet) – „Bad return status for module build“ (DKMS)**
+sysdig ne može da izgradi kernel modul za kernel koji radi (npr. noviji HWE kernel). To nije samo kozmetika: `dpkg` ostaje sa nedovršenim paketom i blokira `apt`. **Ne uklanjaj sysdig** (Cynet ga koristi). Proveri `linux-headers-$(uname -r)` i `/var/lib/dkms/scap/*/build/make.log`. Ako ta verzija sysdig-a ne podržava kernel, rešenje je kernel koji Cynet podržava (npr. GA umesto HWE) ili novija verzija Cynet/sysdig paketa (Cynet podrška). Skripta u koraku update-a prepozna ovaj slučaj i pita da li da nastavi.
+
 **Zabbix agent ne može da se instalira**
 Za novu verziju OS-a Zabbix ponekad kasni sa paketima. Proveri da li postoji paket za tvoju verziju na `repo.zabbix.com`, izaberi drugu Zabbix verziju (7.0 LTS) ili instaliraj iz repozitorijuma distribucije.
 
@@ -631,7 +647,8 @@ U meniju „☰ Prikaži log“, ili `less +G /var/log/vm-provision.log`.
 | `OLD_USER_DEFAULT` | `ubuntu` | user iz templejta koji se preimenuje (ako ne postoji, skripta ponudi listu) |
 | `TEMP_USER_DEFAULT` | prazno | privremeni admin; prazno znači user koji je prvi pokrenuo skriptu (samo za mašinu iz templejta) |
 | `ZBX_CONF` | `/etc/zabbix/zabbix_agent2.conf` | Zabbix konfiguracija |
-| `ZBX_VERSION_DEFAULT` | `7.4` | Zabbix verzija koja se nudi pri instalaciji agenta (7.4 ili 7.0) |
+| `ZBX_VERSION_DEFAULT` | `7.4` | Zabbix verzija koja je podrazumevano označena pri instalaciji agenta (8.0, 7.4, 7.2, 7.0, 6.4, 6.0, 5.0) |
+| `ZBX_VERSIONS` | `8.0 … 5.0` | lista verzija koje se nude |
 | `SERVICES` | `ssh vmtoolsd zabbix-agent2 cyservice` | servisi koji se proveravaju (`ssh` → `sshd` na RHEL-u, automatski) |
 | `NETPLAN_ROLLBACK_SEC_DEFAULT` | `600` | posle koliko sekundi se vraća stara mreža |
 
