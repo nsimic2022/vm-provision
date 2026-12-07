@@ -197,6 +197,44 @@ EOF
   if [[ $fam == rhel ]]; then expect "Zabbix: tačna verzija 6.0.48" '$ dnf -y install zabbix-agent2-6.0.48' "$out"
   else expect "Zabbix: tačna verzija 6.0.48" 'apt-get install -y zabbix-agent2=6.0.48' "$out"; fi
 
+  # ---- 6) Cynet: dostupnost servera (CYNET_HOSTS + adrese iz CynetEPSArguments.txt)
+  out="$W/cy_net.out"
+  printf '%s\n' '-server my-tenant.cynet.com -port 443' > "$W/args.txt"
+  /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; cy_net_check "$2"' _ "$SCRIPT" "$W/args.txt" > "$out" 2>&1 </dev/null
+  expect "Cynet mreža: cdn.cynet.com"            'cdn.cynet.com – dostupan'      "$out"
+  expect "Cynet mreža: sav.cynet.com"            'sav.cynet.com – dostupan'      "$out"
+  expect "Cynet mreža: adresa iz Arguments fajla" 'my-tenant.cynet.com – dostupan' "$out"
+
+  # ---- 7) Kernel i sysdig: DKMS nije izgrađen → ponovna izgradnja
+  out="$W/cy_kernel.out"
+  printf '%s\t%s\n' '!sysdig \(Cynet\) – šta' 'Ponovo izgradi' 'sysdig \(Cynet\) – šta' 'Ništa' > "$W/ans_k"
+  GUM_ANSWERS="$W/ans_k" MOCK_INSTALLED="$MOCK_INSTALLED sysdig" MOCK_DKMS="scap/8.0.0: added" \
+    /usr/bin/timeout 20 bash -c 'source "$1"; detect_os; cy_kernel_check' _ "$SCRIPT" > "$out" 2>&1 </dev/null
+  expect "Kernel/sysdig: prepoznat neizgrađen modul" 'sysdig DKMS modul NIJE izgrađen' "$out"
+  expect "Kernel/sysdig: dkms autoinstall"          '$ dkms autoinstall -k'          "$out"
+  grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Kernel/sysdig – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
+
+  # ---- 7b) Dijagnostika agenata (Cynet + Zabbix)
+  out="$W/diag.out"
+  /usr/bin/timeout 30 bash -c 'source "$1"; ZBX_CONF="$2"; detect_os; step_diag' _ "$SCRIPT" "$W/zabbix_agent2.conf" > "$out" 2>&1 </dev/null
+  grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Dijagnostika – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
+  expect "Dijagnostika: Cynet servis"          'Cynet – servis'                         "$out"
+  expect "Dijagnostika: Cynet konekcije (ss)"  'Cynet – sa kim agent STVARNO razgovara' "$out"
+  expect "Dijagnostika: Cynet DNS"             'cdn.cynet.com →'                        "$out"
+  expect "Dijagnostika: Zabbix mreža"          'Zabbix agent2 – mreža'                  "$out"
+  expect "Dijagnostika: Zabbix savet za server" 'zabbix_get -s'                         "$out"
+
+  # ---- 8) Zatvaranje templejta (seal) – sve stavke u dry-run
+  out="$W/seal.out"
+  printf '%s\t%s\n' 'Upiši TEMPLEJT' 'TEMPLEJT' 'Ugasiti mašinu' 'no' 'Preuzeti novu verziju' 'no' > "$W/ans_s"
+  GUM_ANSWERS="$W/ans_s" /usr/bin/timeout 30 bash -c 'source "$1"; detect_os; seal_template' _ "$SCRIPT" > "$out" 2>&1 </dev/null
+  grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Seal – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
+  expect "Seal: logovi"            '$ journalctl --vacuum-time=1s'          "$out"
+  expect "Seal: machine-id"        'machine-id → prazan'                    "$out"
+  expect "Seal: SSH ključevi + servis za nove pri boot-u" 'vmprov-ssh-keygen' "$out"
+  expect "Seal: bash istorija"     'bash istorija (root i /home/*)'         "$out"
+  expect "Seal: status skripte"    'Status, bekapovi i izveštaji'           "$out"
+
   [[ ${KEEP:-0} == 1 ]] && echo "    (izlazi: $W)" || rm -rf "$W"
 }
 
@@ -246,7 +284,7 @@ run_fresh() {
     expect "osnovni paketi: apt open-vm-tools"  'apt-get install -y open-vm-tools'  "$W/step_base.out"
     expect "osnovni paketi: open-vm-tools start" '$ systemctl enable --now open-vm-tools' "$W/step_base.out"
   fi
-  expect "osnovni paketi: chrony ponuđen"      'chrony – NTP'                       "$W/step_base.out"
+  expect "osnovni paketi: chrony instaliran i uključen" '$ systemctl enable --now chrony' "$W/step_base.out"
   expect "Cynet: nađen CD-ROM"                 'CD-ROM / ISO: /dev/sr0 (CYNET_ISO)' "$W/step_cynet.out"
   expect "Cynet: domen sa CD-a"                'Domen: DOMEN-X'                     "$W/step_cynet.out"
   expect "Cynet: kopija sa CD-a na disk"       "\$ cp -a $W/cdrom/DOMEN-X/. /root/cynet-install/DOMEN-X/" "$W/step_cynet.out"

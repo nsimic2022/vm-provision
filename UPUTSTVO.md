@@ -39,6 +39,8 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 13. [Podešavanja na vrhu skripte](#13-podešavanja-na-vrhu-skripte)
 14. [Testovi](#14-testovi)
 15. [Poznata ograničenja i preporuke](#15-poznata-ograničenja-i-preporuke)
+16. [Dijagnostika agenata (Cynet + Zabbix)](#16-dijagnostika-agenata-cynet--zabbix)
+17. [Zatvaranje templejta (seal)](#17-zatvaranje-templejta-seal)
 
 ---
 
@@ -183,6 +185,9 @@ sudo vm-provision               # glavni meni
 sudo vm-provision --step 8      # odmah korak 8
 sudo vm-provision --dry-run     # samo prikazuje komande, NIŠTA ne menja
 sudo vm-provision --list        # lista koraka
+sudo vm-provision --diag        # dijagnostika agenata: Cynet i Zabbix (poglavlje 16)
+sudo vm-provision --update      # ažuriranje skripte sa GitHub-a (poglavlje 11)
+sudo vm-provision --seal        # zatvaranje templejta – SAMO na templejt mašini (poglavlje 17)
 ```
 
 **Tasteri**
@@ -204,6 +209,9 @@ sudo vm-provision --list        # lista koraka
 - **↺ Resetuj status koraka** – skida ✓ sa koraka koje izabereš (na primer da bi ih ponovio u režimu „Pokreni sve“).
 - **☰ Prikaži log** – otvara log (izlaz iz pregleda sa `q`).
 - **? Uputstvo** – otvara ovo uputstvo.
+- **✚ Dijagnostika agenata** – Cynet i Zabbix: servis, greške, stvarne konekcije, DNS (poglavlje 16).
+- **⇣ Ažuriraj skriptu sa GitHub-a** – `git pull` uz prikaz šta je novo (poglavlje 11).
+- **◆ Zatvori templejt (seal)** – samo na templejt mašini (poglavlje 17).
 - **✗ Izlaz**
 
 **Posle svakog koraka** biraš šta dalje:
@@ -344,7 +352,23 @@ Zatim prikaže trenutne vrednosti iz `zabbix_agent2.conf` i iz `zabbix_agent2.d/
 - **sa CD-a**: folder domena se prvo kopira u `/root/cynet-install/<domen>`, jer je CD samo za čitanje, pa se installer pokreće iz kopije; posle instalacije ponudi odmontiranje i izbacivanje CD-a (zatim u vCenter-u isključi ISO)
 - `cy_uninstall.sh` se **nikad** ne bira kao installer
 - deinstalacija: `cy_uninstall.sh` iz istog domena; ako ga nema, uklanjanje Cynet paketa (`apt purge` / `dnf remove`). Na kraju proveri da nema ni servisa ni paketa.
-- posle instalacije: provera `cyservice` (status, broj restartova) i `vmtoolsd`
+- **pre instalacije**:
+  - **provera kernela i sysdig-a** (vidi dole)
+  - **provera dostupnosti Cynet servera** na portu 443: adrese iz `CYNET_HOSTS` (podrazumevano `cdn.cynet.com`, `sav.cynet.com`) **i adrese pročitane iz `CynetEPSArguments.txt` izabranog domena**. Ide preko proxy-ja ako je podešen. Ako adrese nisu dostupne, pita da li da nastavi.
+- posle instalacije: provera `cyservice` (status, broj restartova), ponovo kernel/sysdig, i `vmtoolsd`
+- „Ništa – samo provera“ (kad je Cynet već instaliran) radi proveru servera i kernela/sysdig-a
+
+**Kernel i sysdig (Cynet).** Cynet koristi sysdig, čiji kernel modul (DKMS) mora da se izgradi za kernel koji radi. Skripta prikaže:
+- kernel i da li je GA ili noviji HWE (Ubuntu)
+- da li su instalirani kernel headers
+- sysdig pakete i DKMS status
+- da li je modul učitan i da li je dpkg ostao nedovršen
+
+Ako modul nije izgrađen, nudi:
+- instalaciju kernel headers-a
+- **ponovnu izgradnju** (`dkms autoinstall` + `dpkg --configure -a`)
+- prikaz DKMS loga
+- na Ubuntu 22.04/24.04 sa HWE kernelom: **prelazak na GA kernel**: `linux-generic`, uklanjanje HWE meta paketa i GA kernel kao podrazumevani u GRUB-u (bekap `/etc/default/grub`). HWE kernel ostaje kao rezerva u GRUB meniju, a reboot je potreban.
 - upozorava ako hostname još nije promenjen ili nema interneta
 
 ### 10. User – preimenovanje ili nov user
@@ -375,7 +399,7 @@ Ostalo:
 Isto kao korak 3. Pokreće se dok je mašina još na staroj mreži.
 
 ### 12. Provera servisa
-Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže status, autostart, PID i od kada servis radi, plus dodatne podatke (verzije, broj restartova Cynet-a, `ssh.socket`). Za servis koji ne radi ponudi `enable --now` i prikaže poslednje linije loga. Na kraju ponovi proveru Zabbix-a.
+Za `ssh` (na RHEL-u `sshd`), `vmtoolsd`, `zabbix-agent2` i `cyservice` prikaže status, autostart, PID i od kada servis radi, plus dodatne podatke (verzije, broj restartova Cynet-a, `ssh.socket`). Za servis koji ne radi ponudi `enable --now` i prikaže poslednje linije loga. Na kraju ponovi proveru Zabbix-a i, ako postoji sysdig, proveru kernela/sysdig-a. Za detaljnu proveru agenata: meni „✚ Dijagnostika agenata“ ili `sudo vm-provision --diag`.
 
 ### 13. Mreža (netplan / NetworkManager)
 Opisano u [poglavlju 8](#8-korak-13--mreža-netplan--networkmanager-i-auto-rollback).
@@ -395,6 +419,8 @@ Proverava:
 - fstab (`findmnt --verify`) i da su svi diskovi iz fstab-a montirani
 - default rutu, gateway, DNS i internet
 - da je vreme sinhronizovano (NTP)
+- ako postoji sysdig: da je DKMS modul izgrađen za kernel koji radi
+- ako je Cynet instaliran: da su Cynet serveri dostupni
 - servise i da nema servisa u stanju „failed“
 - da nema rollback-a mreže na čekanju i da nije potreban reboot
 
@@ -563,7 +589,9 @@ systemctl restart zabbix-agent2
 
 ## 11. Ažuriranje skripte
 
-Kad se skripta promeni na GitHub-u:
+**Iz menija:** „⇣ Ažuriraj skriptu sa GitHub-a“ ili `sudo vm-provision --update`. Prikaže trenutnu verziju i spisak novih izmena, pa posle potvrde uradi `git pull`. Ako se istorija razlikuje, ponudi `git reset --hard origin/main` (lokalne izmene se gube) i na kraju ponudi pokretanje nove verzije.
+
+**Ručno:**
 ```bash
 cd /opt/vm-provision && git pull
 git log --oneline -1          # koja je verzija
@@ -663,6 +691,7 @@ U meniju „☰ Prikaži log“, ili `less +G /var/log/vm-provision.log`.
 | `ZBX_VERSIONS` | `8.0 … 5.0` | lista verzija koje se nude |
 | `SERVICES` | `ssh vmtoolsd zabbix-agent2 cyservice` | servisi koji se proveravaju (`ssh` → `sshd` na RHEL-u, automatski) |
 | `NETPLAN_ROLLBACK_SEC_DEFAULT` | `600` | posle koliko sekundi se vraća stara mreža |
+| `CYNET_HOSTS` | `cdn.cynet.com sav.cynet.com` | Cynet adrese koje se proveravaju (uz adrese iz `CynetEPSArguments.txt`) |
 
 `AUTO_DIR` i `OLD_USER_DEFAULT` mogu da se zadaju i pri pokretanju, npr. `sudo AUTO_DIR=/data/cynet vm-provision`. Mount point za Cynet ISO menja se sa `VMPROV_CDROM_MNT`.
 
@@ -693,9 +722,84 @@ Testovi **ne zamenjuju** probu na pravom klonu: ne proveravaju stvarno ponašanj
 
 ## 15. Poznata ograničenja i preporuke
 
-- **Cynet na klonovima.** Ako je Cynet instaliran **u samom templejtu**, svi klonovi mogu imati isti identitet Cynet agenta, pa se u Cynet konzoli vide kao ista mašina. Preporuka: Cynet ne instalirati u templejt, već na svakom klonu (korak 9), ili proveriti sa Cynet podrškom kako se agent priprema za kloniranje (golden image).
+- **Cynet na klonovima.** Cynet se instalira na svakom klonu, iz domen foldera templejta (`/root/auto/<domen>`) ili sa ISO-a (npr. kad treba novija verzija), pa svaki klon dobija svoj identitet. Cynet agent ne treba instalirati u sam templejt pre kloniranja.
+- **Cynet adrese.** `cdn.cynet.com` i `sav.cynet.com` (`CYNET_HOSTS`) nisu zvanično objavljen spisak i mogu se promeniti. Zato skripta proverava i adrese iz `CynetEPSArguments.txt`, a dijagnostika (poglavlje 16) pokazuje **sa kim agent stvarno razgovara**. Ako se adrese promene, dopuni `CYNET_HOSTS` na vrhu skripte.
 - **sysdig i noviji kerneli.** Cynet koristi sysdig, čiji kernel modul (DKMS) mora da podržava kernel koji radi. Na Ubuntu sa HWE kernelom (npr. 7.0 na 24.04) modul ume da ne prođe. Za servere sa Cynet-om je sigurniji GA kernel (na 24.04: `linux-generic`) ili verzija koju Cynet zvanično podržava.
 - **Zabbix verzija.** Agent mora biti iste ili starije verzije od Zabbix servera/proxy-ja. Stare verzije (5.0, 6.x) često nemaju pakete za najnovije OS-ove (Ubuntu 26.04, RHEL 10); skripta to proveri pre instalacije.
 - **`gum` iz Charm repozitorijuma.** Za meni se instalira `gum` iz spoljnog (Charm) repozitorijuma, koji ostaje dodat u sistem (`/etc/apt/sources.list.d/charm.list` ili `/etc/yum.repos.d/charm.repo`). Ako to nije poželjno, posle pripreme se repo može ukloniti, a `gum` ostaje instaliran.
 - **Testovi su simulacija.** Automatski testovi proveravaju logiku za 15 verzija OS-a, ali ne i stvarno ponašanje vCenter-a, diskova, mreže, Cynet-a i servisa. Novu verziju skripte prvo probaj sa `--dry-run`, pa na probnom klonu.
-- **Templejt se ne priprema ovom skriptom.** Skripta priprema klonove i nove sisteme. Na samom templejtu ne pokreći korake (status bi se preneo na klonove); ako se to desi: `rm -rf /var/lib/vm-provision`.
+- **Na templejtu se ne pokreću koraci** (status bi se preneo na klonove). Za pripremu templejta pred kloniranje postoji posebna opcija „Zatvori templejt“ (poglavlje 17).
+
+---
+
+## 16. Dijagnostika agenata (Cynet + Zabbix)
+
+Meni „✚ Dijagnostika agenata“ ili `sudo vm-provision --diag`. Ništa ne menja, samo proverava i pokazuje. Ne oslanja se na unapred upisane adrese, nego gleda šta agent stvarno radi.
+
+**Cynet**
+| Provera | Kako |
+|---------|------|
+| servis | `systemctl` status, autostart, PID, broj restartova |
+| greške | `journalctl -u cyservice -b -p warning` (od poslednjeg boot-a) |
+| **sa kim agent stvarno razgovara** | `ss -tnp` za proces `cyservice` i njegove procese → IP:port (i ime, ako postoji reverse DNS) |
+| adrese iz konfiguracije | imena servera iz konfiguracionih fajlova u folderu Cynet programa (iz `ExecStart` servisa) + `CYNET_HOSTS` |
+| DNS i 443 | `dig` (ili `getent`) + veza na 443 (preko proxy-ja ako je podešen) |
+| kernel/sysdig | kao u koraku 9 |
+
+Ako nema uspostavljenih konekcija, a DNS i 443 rade, proveri status mašine u **Cynet konzoli (Endpoints)**.
+
+**Zabbix agent2**
+| Provera | Kako |
+|---------|------|
+| servis | `systemctl` status, verzija |
+| lokalni test | `zabbix_agent2 -t agent.ping`, `agent.hostname`, `agent.version` |
+| konfiguracija | `Server=`, `ServerActive=`, `Hostname=` |
+| passive | sluša li na 10050, propušta li firewall 10050/tcp, aktivne konekcije sa servera |
+| active | DNS i veza ka `ServerActive` na 10051 |
+| greške | journal i `/var/log/zabbix/zabbix_agent2.log` |
+| sa servera | ispiše komandu za Zabbix server/proxy: `zabbix_get -s <IP> -k agent.ping` (očekivano `1`) |
+
+**Ručno, iste provere:**
+```bash
+# Cynet
+systemctl status cyservice
+journalctl -u cyservice -b -p warning --no-pager | tail -20
+ss -tnp | grep -i cy                       # sa kim razgovara (IP:port)
+dig +short cdn.cynet.com                   # ili: getent hosts cdn.cynet.com
+curl -sS -o /dev/null -w '%{http_code}\n' https://cdn.cynet.com   # bilo koji HTTP kod = server dostupan
+lsmod | grep -E 'scap|sysdig'; dkms status
+
+# Zabbix agent2
+systemctl status zabbix-agent2
+zabbix_agent2 -t agent.ping
+ss -tlnp | grep 10050                      # passive: sluša li
+grep -E '^(Server|ServerActive|Hostname)=' /etc/zabbix/zabbix_agent2.conf
+tail -50 /var/log/zabbix/zabbix_agent2.log | grep -iE 'error|cannot|failed'
+nc -zv <zabbix-server> 10051               # active: ka serveru
+# na Zabbix serveru/proxy-ju:
+zabbix_get -s <IP-mašine> -k agent.ping    # očekivano: 1
+```
+
+---
+
+## 17. Zatvaranje templejta (seal)
+
+Meni „◆ Zatvori templejt“ ili `sudo vm-provision --seal`. **Samo na templejt mašini**, pre gašenja i *Convert to Template*. Traži da upišeš `TEMPLEJT` za potvrdu.
+
+Ponudi listu, sve označeno; Space označava ili odznačava:
+| Stavka | Šta radi |
+|--------|----------|
+| Ažuriraj vm-provision | `git pull`, da klonovi dobiju najnoviju skriptu |
+| Keš paketa | `apt autoremove` + `apt clean` / `dnf autoremove` + `dnf clean all` |
+| Logovi | `journalctl --vacuum-time=1s`, brisanje rotiranih logova, pražnjenje `/var/log/*` (wtmp, btmp, lastlog...) |
+| Bash istorija | prazni `.bash_history` za root i sve usere |
+| /tmp i /var/tmp | brisanje sadržaja |
+| machine-id | prazan `/etc/machine-id` – svaki klon dobija novi pri prvom boot-u |
+| random-seed | brisanje |
+| SSH host ključevi | brisanje + servis `vmprov-ssh-keygen` koji pri prvom boot-u klona napravi nove **pre** sshd-a (inače se klonu ne bi moglo pristupiti preko SSH-a) |
+| Status vm-provision-a | brisanje statusa, loga, bekapova i izveštaja |
+| cloud-init clean | (ako postoji) cloud-init kreće iz početka na klonu – nije označeno podrazumevano |
+
+Na kraju ponudi gašenje (poweroff). Posle toga u vCenter-u: *Convert to Template* (ili *Clone to Template*). Za trenutnu sesiju istorija se ne čuva.
+
+Napomena: kad se ključevi i machine-id obrišu u templejtu, korak 6 na klonu i dalje radi, ali se tad samo proveri da su ključevi novi.

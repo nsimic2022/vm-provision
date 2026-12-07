@@ -21,6 +21,9 @@ sudo vm-provision               # meni
 sudo vm-provision --dry-run     # proba: prikazuje komande, ništa ne menja
 sudo vm-provision --step 8      # samo jedan korak
 sudo vm-provision --list        # lista koraka
+sudo vm-provision --diag        # dijagnostika: Cynet i Zabbix (servis, greške, konekcije, DNS)
+sudo vm-provision --update      # ažuriraj skriptu sa GitHub-a
+sudo vm-provision --seal        # zatvori templejt – SAMO na templejt mašini
 ```
 
 Tasteri: ↑↓ izbor · Enter potvrda · ←→ Da/Ne · Space označi (više stavki) · Esc odustani
@@ -37,7 +40,7 @@ Tasteri: ↑↓ izbor · Enter potvrda · ←→ Da/Ne · Space označi (više s
 | 6 | SSH ključevi, machine-id, iSCSI | obavezno na svakom klonu |
 | 7 | Diskovi | A = povećan disk · B = nov disk u postojeći LVM · C = nov LVM |
 | 8 | Zabbix | Server= (passive), ServerActive= po potrebi, Hostname= |
-| 9 | Cynet | domen iz `/root/auto` ili ISO |
+| 9 | Cynet | domen iz `/root/auto` ili ISO; pre instalacije proveri Cynet servere (443) i kernel/sysdig |
 | 10 | User | `ubuntu` → novo ime + sudo |
 | 11–12 | Update, servisi | |
 | 13 | Mreža | auto-rollback → vCenter: novi VLAN → login na novu IP → „Radi – OTKAŽI rollback“ |
@@ -63,9 +66,14 @@ Isti meni; skripta prepozna „čist sistem“ i:
 | „Nema interneta“, a apt/dnf radi | provera prati apt/dnf proxy i izvore; vidi poruku (DNS / veza / proxy) |
 | Posle promene mreže nema veze | VLAN u vCenter-u? Za 10 min se stara mreža vraća sama |
 | Cynet ISO se ne vidi | vCenter: CD/DVD → **Connected** → „Ponovo proveri“ |
-| sysdig (Cynet) DKMS greška | ne uklanjaj sysdig; `linux-headers-$(uname -r)`, Cynet podrška za kernel |
+| sysdig (Cynet) DKMS greška | ne uklanjaj sysdig; korak 9 → „Ništa – samo provera“: headers, ponovna izgradnja ili GA kernel |
+| Da li Cynet / Zabbix agent stvarno radi? | `sudo vm-provision --diag` (status, greške, sa kim agent razgovara, DNS, 443 / 10050 / 10051) |
 | „vm-provision je već pokrenut“ | završi drugu sesiju (zaključavanje sprečava dva istovremena pokretanja) |
 
 ## 6. Gde je šta
 
 Log `/var/log/vm-provision.log` · bekapovi `/root/vm-provision-backup/<datum>/` · izveštaj `/root/vm-provision-report-*.txt` · status `/var/lib/vm-provision/`
+
+## 7. Templejt
+
+Pre *Convert to Template* na templejt mašini: `sudo vm-provision --seal` (istorija, logovi, machine-id, SSH ključevi sa automatskim pravljenjem novih pri boot-u, keš, status skripte), pa poweroff.

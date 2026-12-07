@@ -27,13 +27,15 @@ Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao po
 | 6 | Identitet klona: nove SSH host ključeve (poređenje staro/novo), novi `machine-id`, iSCSI initiator, random-seed |
 | 7 | Diskovi i storage – meni: proširenje (growpart/LVM), nov disk u postojeći ili nov LVM, label, fstab preko UUID-a, SMB/NFS mount, Samba/NFS share |
 | 8 | Zabbix agent2 – instalacija (**izbor verzije 8.0 … 5.0, i tačna verzija**), **zamena verzije ili deinstalacija** postojećeg agenta, popravka pogrešnog repoa, `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
-| 9 | Cynet – instalacija / deinstalacija, sa diska **ili CD-ROM-a / ISO-a**, domeni se čitaju iz podfoldera |
+| 9 | Cynet – instalacija / deinstalacija, sa diska **ili CD-ROM-a / ISO-a**, domeni se čitaju iz podfoldera; provera Cynet servera (443) i **kernela/sysdig DKMS-a** (headers, ponovna izgradnja, GA kernel) |
 | 10 | User: preimenovanje usera iz templejta (`usermod -l`, `-d -m`, `groupmod -n`, `chfn`) + admin pravo (`sudo` / `wheel`), ili **nov user sa admin pravom** |
 | 11 | Update – završni |
 | 12 | Provera servisa: ssh/sshd, vmtoolsd, zabbix-agent2, cyservice |
 | 13 | Mreža: nova IP/VLAN preko netplan-a ili NetworkManager-a, bekap, **auto-rollback** |
 | 14 | Brisanje privremenog admin usera (opciono na sistemu od nule) |
 | 15 | Završna provera + izveštaj + reboot |
+
+**Van koraka (meni):** ✚ dijagnostika agenata (Cynet + Zabbix) · ⇣ ažuriranje skripte · ◆ zatvaranje templejta (seal)
 
 ## Instalacija i pokretanje
 
@@ -48,6 +50,9 @@ sudo vm-provision               # meni
 sudo vm-provision --dry-run     # samo prikazuje komande, ništa ne menja
 sudo vm-provision --step 13     # direktno jedan korak
 sudo vm-provision --list
+sudo vm-provision --diag        # dijagnostika agenata (Cynet + Zabbix)
+sudo vm-provision --update      # ažuriranje skripte sa GitHub-a
+sudo vm-provision --seal        # zatvaranje templejta (samo na templejt mašini)
 ```
 
 Ažuriranje: `cd /opt/vm-provision && git pull`

@@ -2,6 +2,15 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-07 (2)
+- **Dijagnostika agenata** (meni ✚ ili `--diag`): Cynet i Zabbix – servis, greške u journal-u/logu, **sa kim agent stvarno razgovara** (`ss`), adrese iz Cynet konfiguracije, DNS (`dig`/`getent`), 443 / 10050 / 10051, lokalni `zabbix_agent2 -t`, komanda za `zabbix_get` sa servera
+- **Cynet**: provera dostupnosti servera (`CYNET_HOSTS` + adrese iz `CynetEPSArguments.txt`) pre instalacije i u završnoj proveri
+- **Kernel i sysdig**: GA/HWE kernel, headers, DKMS status, modul učitan; rešenja: headers, ponovna izgradnja, prelazak na GA kernel (Ubuntu 22.04/24.04)
+- **Zatvaranje templejta** (meni ◆ ili `--seal`): istorija, logovi, machine-id, random-seed, SSH ključevi (+ servis za nove pri boot-u), keš, status skripte, cloud-init clean, poweroff
+- **Ažuriranje skripte** iz menija (⇣ ili `--update`): prikaz novih izmena, `git pull`, rešavanje promenjene istorije, pokretanje nove verzije
+- Ispravka: višestruki izbor (gum) nije označavao stavke sa zarezom u nazivu (osnovni paketi)
+- Testovi: 1000+ provera; simulacija gum-a sada radi kao pravi gum (tačno poklapanje kod --selected)
+
 ## 2026-12-07
 - **Zabbix**: izbor verzije agenta (8.0 LTS, 7.4, 7.2, 7.0 LTS, 6.4, 6.0 LTS, 5.0 LTS ili unos) i tačne verzije (npr. `6.0.48`); provera da paket postoji za taj OS pre instalacije
 - **Zabbix**: kada je agent već instaliran – zadrži / instaliraj drugu verziju (pamti `Server=`, `ServerActive=`, `Hostname=`) / deinstaliraj (po izboru i repo)

@@ -38,7 +38,12 @@ gum)
       while (($#)); do case $1 in --header) header=$2; shift 2 ;; --selected) sel=$2; shift 2 ;; --no-limit) shift ;; --height|--cursor) shift 2 ;; *) opts+=("$1"); shift ;; esac; done
       pick=""
       if a=$(answer "$header"); then for o in "${opts[@]}"; do [[ $o =~ $a ]] && { pick=$o; break; }; done; fi
-      if [[ -z $pick && -n $sel && $sel == *,* ]]; then echo "  [gum choose --no-limit] $header => $sel" >&2; tr ',' '\n' <<<"$sel"; exit 0; fi
+      # kao pravi gum: --selected se deli po zarezu, a označene su samo stavke čiji se naziv TAČNO poklapa
+      if [[ -z $pick && -n $sel && $sel == *,* ]]; then
+        IFS=',' read -ra want <<<"$sel"
+        for o in "${opts[@]}"; do for w in "${want[@]}"; do [[ $o == "$w" ]] && { printf '%s\n' "$o"; break; }; done; done
+        echo "  [gum choose --no-limit] $header => (${#want[@]} delova u --selected)" >&2; exit 0
+      fi
       [[ -z $pick && -n $sel ]] && pick=$sel
       [[ -z $pick ]] && pick=${opts[0]}
       echo "  [gum choose] $header => $pick" >&2
@@ -69,15 +74,15 @@ dpkg)
 dnf|yum)
   [[ $1 == needs-restarting ]] && exit 0
   exit 0 ;;
-apt-get|apt-cache|apt-config|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
+apt-get|apt-cache|apt-config|ss|journalctl|cloud-init|update-grub|modprobe|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
   exit 0 ;;
 # ---------------------------------------------------------------- systemd
 systemctl)
   args=("$@"); unit=""; for a in "${args[@]}"; do [[ $a != -* && $a != "${args[0]}" ]] && unit=$a; done
   case ${args[0]} in
     cat)       has "$unit" "$MOCK_UNITS" ;;
-    is-active) [[ ${args[1]} == --quiet ]] && unit=${args[2]}
-               if has "$unit" "$MOCK_UNITS"; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    is-active) q=0; [[ ${args[1]} == --quiet ]] && { unit=${args[2]}; q=1; }
+               if has "$unit" "$MOCK_UNITS"; then ((q)) || echo active; exit 0; else ((q)) || echo inactive; exit 3; fi ;;
     is-enabled) has "$unit" "$MOCK_UNITS" && echo enabled || { echo disabled; exit 1; } ;;
     show)      [[ $* == *MainPID* ]] && echo 1234; [[ $* == *ActiveEnter* ]] && echo "Thu 2026-12-03 10:00:00 UTC"; [[ $* == *NRestarts* ]] && echo 0; exit 0 ;;
     --failed)  exit 0 ;;
@@ -124,6 +129,7 @@ ufw)
   [[ $1 == status ]] && echo "Status: inactive"; exit 0 ;;
 getenforce) echo "${MOCK_SELINUX:-Disabled}" ;;
 systemd-detect-virt) echo "${MOCK_VIRT:-vmware}" ;;
+dkms) [[ $1 == status ]] && [[ -n ${MOCK_DKMS:-} ]] && echo "$MOCK_DKMS"; exit 0 ;;
 # ---------------------------------------------------------------- CD-ROM (MOCK_CDROM = folder koji glumi montiran ISO)
 lsblk)
   if [[ "$*" == "-dpno NAME,TYPE" && -n ${MOCK_CDROM:-} ]]; then echo "/dev/sda disk"; echo "/dev/sr0 rom"; exit 0; fi

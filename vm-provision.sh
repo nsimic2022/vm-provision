@@ -936,7 +936,8 @@ step_base() {
   mapfile -t cand < <(base_candidates)
   if ((${#cand[@]} == 0)); then ok "Svi osnovni paketi su već instalirani"; return 0; fi
   names=()
-  for line in "${cand[@]}"; do names+=("${line%%|*} – $(cut -d'|' -f3 <<<"$line")"); done
+  # gum --selected razdvaja stavke zarezom – zato u nazivima nema zareza
+  for line in "${cand[@]}"; do names+=("${line%%|*} – $(cut -d'|' -f3 <<<"$line" | tr ',' ';')"); done
   echo
   sel=$(gum choose --no-limit --header "Space = označi/odznači, Enter = instaliraj označeno" \
         --selected "$(IFS=,; echo "${names[*]}")" "${names[@]}") || return 1
@@ -955,6 +956,354 @@ step_base() {
     esac
   done
   [[ $DRY_RUN == 1 ]] || { svc_exists vmtoolsd && svc_check vmtoolsd; }
+  return 0
+}
+
+# ============================ CYNET: mreža, kernel i sysdig =====================
+# Adrese koje Cynet agent mora da dosegne (443). Dopuni po potrebi.
+# Uz ove, proveravaju se i adrese nađene u CynetEPSArguments.txt izabranog domena.
+CYNET_HOSTS=(cdn.cynet.com sav.cynet.com)
+
+# host[:port] → da li odgovara (DNS + TCP; preko proxy-ja ako je podešen)
+host_reachable() {
+  local h=${1%%:*} p=443 proxy
+  [[ $1 == *:* ]] && p=${1##*:}
+  proxy=$(apt_proxy)
+  if command -v curl >/dev/null; then
+    # bilo koji HTTP odgovor (i 403/404) znači da je server dostupan
+    curl -sS -o /dev/null --connect-timeout 8 -m 15 ${proxy:+-x "$proxy"} "https://$h:$p/" 2>/dev/null && return 0
+    [[ -n $proxy ]] && return 1
+  fi
+  getent ahosts "$h" >/dev/null || return 2
+  tcp_ok "$h" "$p"
+}
+
+# Adrese iz CynetEPSArguments.txt (URL-ovi i imena servera)
+cy_args_hosts() {
+  local f=${1:-}
+  [[ -f $f ]] || return 0
+  grep -oE '(https?://)?[A-Za-z0-9]([A-Za-z0-9-]*\.)+[A-Za-z]{2,}(:[0-9]+)?' "$f" 2>/dev/null \
+    | sed -E 's#^https?://##' | grep -viE '\.(txt|deb|rpm|sh|lua|exe|msi)$' | sort -u
+}
+
+cy_net_check() {  # cy_net_check [putanja do CynetEPSArguments.txt]
+  local h rc bad=0
+  local -a hosts=("${CYNET_HOSTS[@]}")
+  mapfile -t -O "${#hosts[@]}" hosts < <(cy_args_hosts "${1:-}")
+  section "Cynet – dostupnost servera"
+  [[ -n $(apt_proxy) ]] && dim "  preko proxy-ja: $(apt_proxy)"
+  for h in $(printf '%s\n' "${hosts[@]}" | awk '!s[$0]++'); do
+    host_reachable "$h"; rc=$?
+    case $rc in
+      0) ok "$h – dostupan" ;;
+      2) err "$h – DNS ne razrešava"; bad=1 ;;
+      *) err "$h – nema veze (firewall / proxy?)"; bad=1 ;;
+    esac
+  done
+  ((bad)) && warn "Cynet agent neće moći da se registruje/ažurira dok ove adrese nisu dostupne (TCP 443)."
+  return $bad
+}
+
+# GA (osnovni) kernel po verziji Ubuntu-a; noviji kernel = HWE
+ubuntu_ga_kernel() { case $OS_VER in 20.04) echo 5.4 ;; 22.04) echo 5.15 ;; 24.04) echo 6.8 ;; 26.04) echo 7.0 ;; esac; }
+kernel_is_hwe() {
+  [[ $OS_FAMILY == debian ]] || return 1
+  local ga run; ga=$(ubuntu_ga_kernel); run=$(uname -r | cut -d. -f1,2)
+  [[ -n $ga && $run != "$ga" ]]
+}
+kernel_headers_ok() { [[ -d /lib/modules/$(uname -r)/build ]]; }
+sysdig_dkms_line() { command -v dkms >/dev/null && dkms status 2>/dev/null | grep -iE 'scap|sysdig|falco'; }
+sysdig_module_loaded() { lsmod 2>/dev/null | grep -qE '^(scap|sysdig_probe|falco)\b'; }
+
+# Kernel + sysdig (Cynet) – sve provere i ponuđena rešenja
+cy_kernel_check() {
+  local kr ga flavor dk pkgs hdr mod broken act
+  section "Kernel i sysdig (Cynet)"
+  kr=$(uname -r); ga=$(ubuntu_ga_kernel)
+  flavor="—"; [[ $OS_FAMILY == debian ]] && { kernel_is_hwe && flavor="HWE (noviji od GA $ga)" || flavor="GA"; }
+  pkgs=$(pkg_find 'sysdig|scap|falco')
+  dk=$(sysdig_dkms_line)
+  kernel_headers_ok && hdr="da" || hdr="NE"
+  sysdig_module_loaded && mod="da" || mod="ne"
+  broken=""; [[ $OS_FAMILY == debian ]] && broken=$(dpkg --audit 2>/dev/null | grep -iE 'sysdig|scap|falco')
+  box "Kernel:           $kr  ($flavor)" \
+      "Kernel headers:   $hdr" \
+      "sysdig paketi:    ${pkgs:-nema}" \
+      "DKMS:             ${dk:-nema podataka}" \
+      "Modul učitan:     $mod" \
+      "dpkg nedovršeno:  ${broken:+DA – $broken}${broken:-ne}"
+  [[ -z $pkgs ]] && { dim "  sysdig nije instaliran – ništa za proveru (Cynet ga instalira sam)"; kernel_is_hwe && warn "HWE kernel: ako Cynet instalira sysdig, njegov DKMS modul možda neće proći (poznat problem sa novijim kernelima)."; return 0; }
+
+  # sve u redu?
+  if [[ -z $broken && $hdr == da ]] && grep -q "$kr" <<<"$dk" && grep -qi installed <<<"$dk"; then
+    ok "sysdig DKMS modul je izgrađen za $kr"; return 0
+  fi
+  warn "sysdig DKMS modul NIJE izgrađen za kernel $kr – Cynet može raditi bez kernel modula (umanjena zaštita)."
+  local lg; lg=$(ls -1t /var/lib/dkms/{scap,sysdig}/*/build/make.log 2>/dev/null | head -1)
+  [[ -n $lg ]] && dim "  log: $lg"
+  while true; do
+    local -a kopts=()
+    [[ $hdr == NE ]] && kopts+=("Instaliraj kernel headers za $kr")
+    kopts+=("Ponovo izgradi DKMS modul za $kr (+ dovrši dpkg)")
+    kernel_is_hwe && [[ $OS_VER == 22.04 || $OS_VER == 24.04 ]] && kopts+=("Pređi na GA kernel ($ga) – podrazumevani pri boot-u")
+    kopts+=("Prikaži DKMS log" "Ništa – nastavi")
+    act=$(choose "sysdig (Cynet) – šta radiš?" "${kopts[@]}") || return 1
+    case $act in
+      "Instaliraj kernel headers"*)
+        if [[ $OS_FAMILY == debian ]]; then pkg_install "linux-headers-$kr" && hdr=da
+        else pkg_install "kernel-devel-$kr" && hdr=da; fi ;;
+      "Ponovo izgradi"*)
+        run_sh "Brisanje starih crash izveštaja" "rm -f /var/crash/*.crash"
+        run "dkms autoinstall -k $kr" dkms autoinstall -k "$kr"
+        [[ $OS_FAMILY == debian ]] && run "dpkg --configure -a" dpkg --configure -a
+        [[ $DRY_RUN == 1 ]] && return 0
+        dk=$(sysdig_dkms_line); echo "$dk"
+        grep -q "$kr" <<<"$dk" && grep -qi installed <<<"$dk" && { ok "DKMS modul izgrađen"; run "modprobe scap" modprobe scap; return 0; }
+        err "Izgradnja i dalje ne prolazi – ova verzija sysdig-a verovatno ne podržava kernel $kr" ;;
+      "Pređi na GA"*) kernel_switch_ga && return 0 ;;
+      "Prikaži DKMS log"*) tail -n 40 "$(ls -1t /var/lib/dkms/{scap,sysdig}/*/build/make.log 2>/dev/null | head -1)" 2>/dev/null || dim "  nema loga" ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# Ubuntu: instaliraj GA kernel, ukloni HWE meta paket (nema više automatskog prelaska na HWE),
+# i postavi GA kernel kao podrazumevani u GRUB-u. HWE kernel ostaje instaliran kao rezerva.
+kernel_switch_ga() {
+  local ga meta_hwe gaver entry
+  ga=$(ubuntu_ga_kernel); meta_hwe="linux-generic-hwe-$OS_VER"
+  box "Prelazak na GA kernel $ga (Ubuntu $OS_VER)" \
+      "1. apt install linux-generic (GA kernel + headers)" \
+      "2. apt remove $meta_hwe (bez automatskog prelaska na HWE)" \
+      "3. GRUB: podrazumevani kernel = najnoviji $ga" \
+      "4. reboot (na kraju)  – HWE kernel ostaje kao rezerva u GRUB meniju"
+  confirm "Nastaviti?" || return 1
+  pkg_install linux-generic || return 1
+  pkg_installed "$meta_hwe" && run "apt remove $meta_hwe" apt-get -y remove "$meta_hwe"
+  if [[ $DRY_RUN == 1 ]]; then warn "DRY-RUN – GRUB se ne menja"; return 0; fi
+  gaver=$(ls -1 /boot/vmlinuz-"$ga".* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)
+  [[ -n $gaver ]] || { err "GA kernel $ga nije nađen u /boot"; return 1; }
+  entry="Advanced options for Ubuntu>Ubuntu, with Linux $gaver"
+  backup_file /etc/default/grub
+  run_sh "GRUB_DEFAULT → $gaver" "sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=\"$entry\"|' /etc/default/grub"
+  run "update-grub" update-grub || return 1
+  run "linux-headers-$gaver" apt-get install -y "linux-headers-$gaver"
+  ok "Posle reboot-a radi kernel $gaver. Proveri: uname -r, pa ponovo korak $(step_no step_cynet) (provera)."
+  warn "Reboot je potreban – ponuđen je u koraku $(step_no step_final), ili odmah: systemctl reboot"
+}
+
+# ============================ ZATVARANJE TEMPLEJTA (seal) =======================
+# Radi se SAMO na templejt mašini, pre gašenja i pretvaranja u templejt u vCenter-u.
+seal_template() {
+  local w sel item
+  local -a items
+  clear; header "Zatvaranje templejta (seal)"
+  gum style --border thick --border-foreground "$C_ERR" --padding "1 2" \
+    "Ovo se radi SAMO na TEMPLEJT mašini, pre gašenja i Convert to Template." \
+    "Briše istoriju, logove, identitet mašine (machine-id, SSH ključeve...) i status skripte," \
+    "da bi svaki klon krenuo čist. Na običnoj mašini ovo NE pokreći."
+  w=$(ask "Upiši TEMPLEJT za potvrdu" "" "TEMPLEJT") || return 1
+  [[ $w == TEMPLEJT ]] || { warn "Odustato"; return 1; }
+
+  items=(
+    "Ažuriraj vm-provision skriptu (git pull)"
+    "Očisti keš paketa (apt/dnf clean)"
+    "Obriši logove (journal · /var/log · wtmp/btmp/lastlog)"
+    "Obriši bash istoriju svih usera"
+    "Obriši /tmp i /var/tmp"
+    "Isprazni machine-id (svaki klon dobija novi pri boot-u)"
+    "Obriši random-seed"
+    "Obriši SSH host ključeve (+ automatsko pravljenje novih pri boot-u)"
+    "Obriši status · log · bekapove i izveštaje vm-provision-a"
+  )
+  command -v cloud-init >/dev/null && items+=("cloud-init clean (cloud-init kreće iz početka na klonu)")
+  sel=$(gum choose --no-limit --header "Space = označi/odznači, Enter = izvrši označeno" \
+        --selected "$(IFS=,; echo "${items[*]:0:9}")" "${items[@]}") || return 1
+  [[ -z $sel ]] && return 0
+  while read -r item; do
+    [[ -z $item ]] && continue
+    section "$item"
+    case $item in
+      Ažuriraj*) self_update --no-restart ;;
+      "Očisti keš"*)
+        if [[ $OS_FAMILY == debian ]]; then run "apt autoremove" apt-get -y autoremove --purge; run "apt clean" apt-get clean
+        else run "$PKG autoremove" "$PKG" -y autoremove; run "$PKG clean all" "$PKG" clean all; fi ;;
+      "Obriši logove"*)
+        run "journalctl --rotate" journalctl --rotate
+        run "journalctl --vacuum-time=1s" journalctl --vacuum-time=1s
+        run_sh "Rotirani logovi (*.gz, *.1, *.old)" "find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete"
+        run_sh "Pražnjenje logova u /var/log" "find /var/log -type f \( -name '*.log' -o -name 'messages' -o -name 'secure' -o -name 'syslog' -o -name 'wtmp' -o -name 'btmp' -o -name 'lastlog' \) -exec truncate -s 0 {} +" ;;
+      "Obriši bash"*)
+        run_sh "bash istorija (root i /home/*)" "for f in /root/.bash_history /home/*/.bash_history; do [ -f \"\$f\" ] && : > \"\$f\"; done"
+        dim "  trenutna sesija: na kraju izađi sa 'history -c && history -w && unset HISTFILE && exit'" ;;
+      "Obriši /tmp"*) run_sh "/tmp i /var/tmp" "find /tmp /var/tmp -mindepth 1 -xdev -delete 2>/dev/null; true" ;;
+      "Isprazni machine-id"*)
+        run_sh "machine-id → prazan" ": > /etc/machine-id && rm -f /var/lib/dbus/machine-id && ln -sf /etc/machine-id /var/lib/dbus/machine-id" ;;
+      "Obriši random-seed"*) run "random-seed" rm -f /var/lib/systemd/random-seed ;;
+      "Obriši SSH"*)
+        # bez ključeva sshd ne bi startovao – servis ih pravi pri prvom boot-u klona (pre sshd)
+        run_sh "Servis vmprov-ssh-keygen (novi ključevi pri boot-u)" "printf '%s\n' '[Unit]' 'Description=vm-provision: novi SSH host kljucevi ako ne postoje' 'ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key' 'Before=ssh.service sshd.service ssh.socket' '' '[Service]' 'Type=oneshot' 'ExecStart=/usr/bin/ssh-keygen -A' '' '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/vmprov-ssh-keygen.service && systemctl daemon-reload && systemctl enable vmprov-ssh-keygen.service"
+        run_sh "Brisanje SSH host ključeva" "rm -f /etc/ssh/ssh_host_*" ;;
+      "Obriši status"*)
+        run_sh "Status, bekapovi i izveštaji vm-provision-a" "find '$STATE_DIR' -mindepth 1 ! -name .lock -delete; rm -rf '$BACKUP_ROOT' /root/vm-provision-report-*.txt; : > '$LOG_FILE'" ;;
+      cloud-init*) run "cloud-init clean --logs" cloud-init clean --logs ;;
+    esac
+  done <<<"$sel"
+  section "Gotovo"
+  ok "Templejt je očišćen."
+  dim "  Sledeće: ugasi mašinu i u vCenter-u: Convert to Template (ili Clone to Template)."
+  if confirm "Ugasiti mašinu sada (poweroff)?"; then
+    dim "  istorija ove sesije se ne čuva"; unset HISTFILE
+    run "poweroff" systemctl poweroff
+  fi
+}
+
+# ============================ AŽURIRANJE SKRIPTE ================================
+self_update() {
+  local dir cur new n
+  dir=$(dirname "$(readlink -f "$0")")
+  if ! git -C "$dir" rev-parse --git-dir &>/dev/null; then
+    err "$dir nije git repo – ažuriraj ručno (vidi UPUTSTVO, poglavlje 11)"; return 1
+  fi
+  cur=$(git -C "$dir" log -1 --format='%h %cs')
+  info "Trenutna verzija: $cur"
+  run_tty "git fetch" git -C "$dir" fetch origin || { err "Nema veze sa GitHub-om (ili treba token za privatan repo)"; return 1; }
+  n=$(git -C "$dir" rev-list --count HEAD..origin/main 2>/dev/null || echo 0)
+  if [[ $DRY_RUN != 1 && $n == 0 ]] && git -C "$dir" merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
+    ok "Već je najnovija verzija ($cur)"; return 0
+  fi
+  info "Nove izmene ($n):"; git -C "$dir" log --oneline HEAD..origin/main 2>/dev/null | head -15 | sed 's/^/    /'
+  confirm "Preuzeti novu verziju?" || return 1
+  if ! run "git pull --ff-only" git -C "$dir" pull --ff-only origin main; then
+    warn "Istorija se razlikuje (lokalne izmene ili promenjena istorija na GitHub-u)."
+    confirm "Zameniti lokalnu kopiju verzijom sa GitHub-a? (lokalne izmene se gube)" || return 1
+    run "git reset --hard origin/main" git -C "$dir" reset --hard origin/main || return 1
+  fi
+  git -C "$dir" config pull.ff only
+  new=$(git -C "$dir" log -1 --format='%h %cs')
+  ok "Ažurirano: $cur → $new"
+  [[ ${1:-} == --no-restart || $DRY_RUN == 1 ]] && return 0
+  confirm "Pokrenuti novu verziju odmah?" && { flock -u 9 2>/dev/null; exec "$0"; }
+  return 0
+}
+
+# ============================ DIJAGNOSTIKA AGENATA (Cynet + Zabbix) =============
+# Ne oslanja se na unapred upisane adrese: gleda sa kim agent STVARNO razgovara (ss),
+# šta piše u njegovoj konfiguraciji na disku, status servisa i greške u journal-u.
+
+# Udaljene adrese sa kojima su procesi servisa trenutno povezani (IP:port)
+svc_remote_peers() {
+  local s=$1 pids p
+  pids=$(systemctl show -p MainPID --value "$s" 2>/dev/null)
+  [[ -z $pids || $pids == 0 ]] && return 0
+  # glavni proces + deca (Cynet ima više procesa)
+  pids="$pids $(pgrep -P "$pids" 2>/dev/null | xargs)"
+  for p in $pids; do
+    ss -tnpH state established 2>/dev/null | grep -F "pid=$p," | awk '{print $4}'
+  done | sort -u
+}
+# IP → ime (reverse DNS), ako postoji
+ip_name() { getent hosts "${1%:*}" 2>/dev/null | awk '{print $2; exit}'; }
+# Kratka DNS provera imena (dig ako postoji, inače getent)
+dns_lookup() {
+  if command -v dig >/dev/null; then dig +short "$1" 2>/dev/null | head -3 | xargs
+  else getent ahosts "$1" 2>/dev/null | awk '{print $1}' | sort -u | head -3 | xargs; fi
+}
+# Greške u journal-u servisa od poslednjeg boot-a
+svc_journal_errors() { journalctl -u "$1" -b -p warning --no-pager -o short-iso 2>/dev/null | tail -n "${2:-10}"; }
+
+# Cynet konfiguracija na disku: folder programa iz ExecStart-a → imena servera u konfiguraciji
+cy_conf_hosts() {
+  local exe dir
+  exe=$(systemctl show -p ExecStart --value cyservice 2>/dev/null | grep -oE 'path=[^ ;]+' | head -1 | cut -d= -f2)
+  [[ -z $exe ]] && exe=$(systemctl show -p ExecStart --value cyservice 2>/dev/null | grep -oE '/[^ ;]+' | head -1)
+  [[ -n $exe ]] || return 0
+  dir=$(dirname "$exe")
+  # nikad ne pretražuj koren ili sistemske foldere – samo folder Cynet programa
+  [[ -d $dir && $dir != / && $dir != /usr/bin && $dir != /usr/sbin && $dir != /bin && $dir != /sbin ]] || return 0
+  echo "# $dir"
+  find "$dir" -maxdepth 2 -type f -size -2M \( -iname '*.conf' -o -iname '*.cfg' -o -iname '*.json' -o -iname '*.ini' -o -iname '*.txt' -o -iname '*.xml' -o -iname '*.yaml' \) \
+    -exec grep -ohiE '([a-z0-9-]+\.)+cynet\.com|https?://[^ "<>]+' {} + 2>/dev/null | sed -E 's#^https?://##; s#/.*##' | sort -u
+}
+
+diag_cynet() {
+  local peers p n hosts h
+  section "Cynet – servis"
+  if ! svc_exists cyservice; then warn "cyservice ne postoji – Cynet nije instaliran"; return 1; fi
+  svc_check cyservice
+  section "Cynet – greške u journal-u (od boot-a)"
+  n=$(svc_journal_errors cyservice 100 | grep -vc '^-- ')
+  if ((n > 0)); then warn "$n upozorenja/grešaka:"; svc_journal_errors cyservice 10 | sed 's/^/    /'
+  else ok "Nema upozorenja ni grešaka u journal-u"; fi
+  section "Cynet – sa kim agent STVARNO razgovara (ss)"
+  mapfile -t peers < <(svc_remote_peers cyservice)
+  if ((${#peers[@]})); then
+    for p in "${peers[@]}"; do ok "$p  ${p:+$(ip_name "$p")}"; done
+  else
+    warn "Nema uspostavljenih konekcija – agent ne razgovara sa Cynet serverom (mreža, proxy ili agent ne radi)"
+  fi
+  section "Cynet – adrese iz konfiguracije i DNS"
+  mapfile -t hosts < <({ cy_conf_hosts; printf '%s\n' "${CYNET_HOSTS[@]}"; } | awk '!s[$0]++')
+  for h in "${hosts[@]}"; do
+    [[ $h == \#* ]] && { dim "  konfiguracija: ${h#\# }"; continue; }
+    [[ -z $h ]] && continue
+    if [[ -n $(dns_lookup "$h") ]]; then
+      if host_reachable "$h"; then ok "$h → $(dns_lookup "$h")  (443 dostupan)"
+      else warn "$h → $(dns_lookup "$h")  (443 NIJE dostupan)"; fi
+    else err "$h – DNS ne razrešava"; fi
+  done
+  dim "  Napomena: ako nema konekcija, a DNS i 443 rade, proveri status agenta u Cynet konzoli (Endpoints)."
+  [[ -n $(pkg_find 'sysdig|scap|falco') ]] && cy_kernel_check
+  dim "  Detaljna provera agenata (konekcije, DNS, greške): meni → ✚ Dijagnostika agenata, ili: sudo vm-provision --diag"
+  return 0
+}
+
+diag_zabbix() {
+  local peers p n srv act h port lg
+  section "Zabbix agent2 – servis"
+  if ! svc_exists zabbix-agent2; then warn "zabbix-agent2 ne postoji"; return 1; fi
+  svc_check zabbix-agent2
+  section "Zabbix agent2 – lokalni test"
+  if command -v zabbix_agent2 >/dev/null; then
+    zabbix_agent2 -t agent.ping 2>/dev/null | sed 's/^/    /'
+    zabbix_agent2 -t agent.hostname 2>/dev/null | sed 's/^/    /'
+    zabbix_agent2 -t agent.version 2>/dev/null | sed 's/^/    /'
+  fi
+  section "Zabbix agent2 – konfiguracija"
+  srv=$(zbx_get Server); act=$(zbx_get ServerActive)
+  box "Server=        ${srv:-—}   (passive: server se javlja agentu na 10050)" \
+      "ServerActive=  ${act:-isključeno}   (active: agent šalje serveru na 10051)" \
+      "Hostname=      $(zbx_get Hostname | sed 's/^$/(automatski: ime mašine)/')"
+  section "Zabbix agent2 – mreža"
+  if ss -tlnH 2>/dev/null | grep -q ':10050 '; then ok "Sluša na 10050 (passive)"; else err "NE sluša na 10050"; fi
+  if [[ $(fw_type) != none ]]; then fw_port_open 10050/tcp && ok "Firewall ($(fw_type)) propušta 10050/tcp" || err "Firewall ($(fw_type)) NE propušta 10050/tcp"; fi
+  mapfile -t peers < <(svc_remote_peers zabbix-agent2; ss -tnH state established '( sport = :10050 )' 2>/dev/null | awk '{print $4}')
+  if ((${#peers[@]})); then for p in $(printf '%s\n' "${peers[@]}" | sort -u); do ok "konekcija: $p  $(ip_name "$p")"; done
+  else dim "  trenutno nema uspostavljenih konekcija (passive provere dolaze periodično)"; fi
+  if [[ -n $act ]]; then
+    IFS=, read -ra list <<<"$act"
+    for h in "${list[@]}"; do
+      port=10051; [[ $h == *:* ]] && { port=${h##*:}; h=${h%:*}; }
+      valid_ip "$h" || dim "  DNS $h → $(dns_lookup "$h")"
+      tcp_ok "$h" "$port" && ok "Active: $h:$port dostupan" || err "Active: $h:$port NIJE dostupan"
+    done
+  fi
+  section "Zabbix agent2 – greške (journal i log)"
+  n=$(svc_journal_errors zabbix-agent2 100 | grep -vc '^-- ')
+  ((n > 0)) && { warn "journal: $n upozorenja/grešaka"; svc_journal_errors zabbix-agent2 5 | sed 's/^/    /'; } || ok "journal: bez grešaka"
+  lg=/var/log/zabbix/zabbix_agent2.log
+  if [[ -f $lg ]]; then
+    n=$(tail -n 300 "$lg" | grep -ciE 'error|cannot|failed|refused')
+    ((n > 0)) && { warn "$lg: $n grešaka u poslednjih 300 linija"; tail -n 300 "$lg" | grep -iE 'error|cannot|failed|refused' | tail -5 | sed 's/^/    /'; } || ok "$lg: bez grešaka"
+  fi
+  dim "  Provera sa Zabbix servera/proxy-ja:  zabbix_get -s $(ip -o -4 addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1) -k agent.ping   (očekivano: 1)"
+  return 0
+}
+
+step_diag() {
+  clear; header "Dijagnostika agenata (Cynet + Zabbix)"
+  diag_cynet
+  diag_zabbix
   return 0
 }
 
@@ -1030,7 +1379,8 @@ fix_dpkg() {
       "1. linux-headers za ovaj kernel:  apt install linux-headers-$(uname -r)" \
       "2. log greške:  ls /var/lib/dkms/scap/*/build/make.log" \
       "3. ako ova verzija sysdig-a ne podržava novi kernel: GA kernel umesto HWE," \
-      "   ili novija verzija Cynet/sysdig paketa (Cynet podrška)"
+      "   ili novija verzija Cynet/sysdig paketa (Cynet podrška)" \
+      "Detaljna provera i rešenja (headers, DKMS, GA kernel): korak $(step_no step_cynet) → Ništa – samo provera"
     confirm "Nastaviti update uprkos ovome?" || return 1
   fi
   return 0
@@ -1921,7 +2271,7 @@ step_cynet() {
         "Deinstaliraj pa instaliraj ponovo (izbor domena)" \
         "Instaliraj ponovo preko postojeće") || return 1
     case $act in
-      Ništa*)        return 0 ;;
+      Ništa*)        cy_net_check "$(find_auto_dir_quiet >/dev/null 2>&1; ls "$AUTO_DIR"/"$(getvar DOMAIN)"/CynetEPSArguments.txt 2>/dev/null)"; cy_kernel_check; return 0 ;;
       "Deinstaliraj") cy_uninstall; return ;;
       Deinstaliraj*) cy_uninstall || return 1 ;;
       *)             : ;;
@@ -1962,6 +2312,9 @@ step_cynet() {
     run "chmod +x $CY_RUN" chmod +x "$inst"
   fi
 
+  cy_kernel_check
+  cy_net_check "$dir/CynetEPSArguments.txt" || confirm "Cynet serveri nisu dostupni. Nastaviti instalaciju ipak?" || return 1
+
   if [[ -z $(getvar NEW_HOSTNAME) ]]; then
     warn "Hostname još nije promenjen (korak $(step_no step_hostname)) – Cynet će registrovati mašinu kao '$(hostname)'"
     confirm "Nastaviti ipak?" || return 1
@@ -1978,6 +2331,7 @@ step_cynet() {
   [[ $DRY_RUN == 1 ]] && return 0
   svc_check cyservice || { err "cyservice nije aktivan"; return 1; }
   setvar CYNET_STATE "installed"
+  cy_kernel_check
   svc_check vmtoolsd
 }
 
@@ -2110,6 +2464,7 @@ step_services() {
   for s in "${SERVICES[@]}"; do svc_check "$s"; done
   section "Zabbix agent"
   if svc_exists zabbix-agent2; then info "Zabbix:"; zbx_verify; fi
+  [[ -n $(pkg_find 'sysdig|scap|falco') ]] && cy_kernel_check
   if [[ -n $(systemctl --failed --no-legend) ]]; then warn "Failed jedinice:"; systemctl --failed --no-pager; fi
   for s in "${failed[@]}"; do
     svc_exists "$s" || continue
@@ -2361,6 +2716,10 @@ step_final() {
   chk "Nema failed servisa" bash -c '[[ -z $(systemctl --failed --no-legend) ]]'
   chk "Netplan rollback nije na čekanju" bash -c "! systemctl is-active --quiet $ROLLBACK_UNIT.timer"
   chk "Vreme sinhronizovano (NTP)" ntp_synced
+  if [[ -n $(pkg_find 'sysdig|scap|falco') ]]; then
+    chk "sysdig (Cynet) DKMS modul za kernel $(uname -r)" bash -c "dkms status 2>/dev/null | grep -iE 'scap|sysdig' | grep '$(uname -r)' | grep -qi installed"
+  fi
+  if cy_installed; then chk "Cynet serveri dostupni (${CYNET_HOSTS[*]})" cy_net_check; fi
   chk "Reboot nije potreban" no_reboot_required
 
   section "Izveštaj"
@@ -2519,7 +2878,9 @@ main_menu() {
       if is_done "$n"; then items+=("✓ $(printf '%02d' "$n"). $title")
       else items+=("○ $(printf '%02d' "$n"). $title"); [[ -z $next ]] && next="○ $(printf '%02d' "$n"). $title"; fi
     done
-    items+=("▶ Pokreni sve preostale korake redom" "↺ Resetuj status koraka" "☰ Prikaži log" "? Uputstvo" "✗ Izlaz")
+    items+=("▶ Pokreni sve preostale korake redom" "↺ Resetuj status koraka" "☰ Prikaži log" "? Uputstvo"
+            "✚ Dijagnostika agenata (Cynet + Zabbix)"
+            "⇣ Ažuriraj skriptu sa GitHub-a" "◆ Zatvori templejt (seal) – samo na templejt mašini" "✗ Izlaz")
     sel_args=(); [[ -n $next ]] && sel_args=(--selected "$next")
     sel=$(gum choose --height 24 --header "↑↓ izbor · Enter pokreni   (✓ urađeno, ○ nije)" "${sel_args[@]}" "${items[@]}") || break
     case $sel in
@@ -2527,6 +2888,9 @@ main_menu() {
       "↺"*) reset_status ;;
       "☰"*) less +G "$LOG_FILE" ;;
       "?"*) show_manual ;;
+      "⇣"*) clear; header "Ažuriranje skripte"; self_update; pause ;;
+      "✚"*) step_diag; pause ;;
+      "◆"*) seal_template; pause ;;
       "✗"*) break ;;
       *) idx=$(sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' <<<"$sel"); run_from $((10#$idx - 1)) ;;
     esac
@@ -2551,7 +2915,10 @@ ensure_gum() {
 }
 
 usage() {
-  echo "Upotreba: sudo $0 [--dry-run] [--step N] [--list]"
+  echo "Upotreba: sudo $0 [--dry-run] [--step N] [--list] [--update] [--seal]"
+  echo "  --update   ažuriraj skriptu sa GitHub-a (git pull)"
+  echo "  --seal     zatvori templejt pre Convert to Template (samo na templejt mašini)"
+  echo "  --diag     dijagnostika agenata: Cynet i Zabbix (servis, greške, konekcije, DNS)"
   echo; for i in "${!STEPS[@]}"; do printf '  %2d. %s\n' $((i+1)) "${STEPS[$i]#*|}"; done
 }
 
@@ -2570,6 +2937,9 @@ while (($#)); do
   case $1 in
     --dry-run) DRY_RUN=1 ;;
     --step)    STEP_ARG=${2:-}; shift ;;
+    --seal)    STEP_ARG=seal ;;
+    --update)  STEP_ARG=update ;;
+    --diag)    STEP_ARG=diag ;;
     --list|-l|--help|-h) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
@@ -2577,7 +2947,9 @@ while (($#)); do
 done
 
 if [[ $EUID -ne 0 ]]; then
-  re_args=(); [[ -n $STEP_ARG ]] && re_args+=(--step "$STEP_ARG"); [[ $DRY_RUN == 1 ]] && re_args+=(--dry-run)
+  re_args=()
+  case $STEP_ARG in seal) re_args+=(--seal) ;; update) re_args+=(--update) ;; diag) re_args+=(--diag) ;; "") ;; *) re_args+=(--step "$STEP_ARG") ;; esac
+  [[ $DRY_RUN == 1 ]] && re_args+=(--dry-run)
   exec sudo "$0" "${re_args[@]}"
 fi
 
@@ -2608,6 +2980,9 @@ if ! os_supported; then
   confirm "Nastaviti ipak?" || exit 1
 fi
 
+if [[ $STEP_ARG == seal ]]; then seal_template; exit $?; fi
+if [[ $STEP_ARG == update ]]; then self_update; exit $?; fi
+if [[ $STEP_ARG == diag ]]; then step_diag; exit $?; fi
 if [[ -n $STEP_ARG ]]; then
   [[ $STEP_ARG =~ ^[0-9]+$ ]] && ((STEP_ARG >= 1 && STEP_ARG <= ${#STEPS[@]})) || { usage; exit 1; }
   confirm_network
