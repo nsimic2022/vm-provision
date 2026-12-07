@@ -35,7 +35,7 @@ Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao po
 | 14 | Brisanje privremenog admin usera (opciono na sistemu od nule) |
 | 15 | Završna provera + izveštaj + reboot |
 
-**Van koraka (meni):** ✚ dijagnostika agenata (Cynet + Zabbix) · ⇣ ažuriranje skripte · ◆ zatvaranje templejta (seal)
+**Van koraka (meni):** ✚ dijagnostika agenata (Cynet + Zabbix) · ⇣ ažuriranje skripte · ◆ zatvaranje templejta (seal) · ✖ uklanjanje vm-provision-a (+ reboot)
 
 ## Instalacija i pokretanje
 
@@ -53,6 +53,7 @@ sudo vm-provision --list
 sudo vm-provision --diag        # dijagnostika agenata (Cynet + Zabbix)
 sudo vm-provision --update      # ažuriranje skripte sa GitHub-a
 sudo vm-provision --seal        # zatvaranje templejta (samo na templejt mašini)
+sudo vm-provision --remove      # uklanjanje vm-provision-a sa mašine (+ reboot)
 ```
 
 Ažuriranje: `cd /opt/vm-provision && git pull`

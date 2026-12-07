@@ -41,6 +41,7 @@ Ista skripta radi na svim ovim sistemima. Na drugim verzijama upozori i pita da 
 15. [Poznata ograničenja i preporuke](#15-poznata-ograničenja-i-preporuke)
 16. [Dijagnostika agenata (Cynet + Zabbix)](#16-dijagnostika-agenata-cynet--zabbix)
 17. [Zatvaranje templejta (seal)](#17-zatvaranje-templejta-seal)
+18. [Uklanjanje vm-provision sa mašine](#18-uklanjanje-vm-provision-sa-mašine)
 
 ---
 
@@ -188,6 +189,7 @@ sudo vm-provision --list        # lista koraka
 sudo vm-provision --diag        # dijagnostika agenata: Cynet i Zabbix (poglavlje 16)
 sudo vm-provision --update      # ažuriranje skripte sa GitHub-a (poglavlje 11)
 sudo vm-provision --seal        # zatvaranje templejta – SAMO na templejt mašini (poglavlje 17)
+sudo vm-provision --remove      # ukloni vm-provision i tragove, pa reboot (poglavlje 18)
 ```
 
 **Tasteri**
@@ -212,6 +214,7 @@ sudo vm-provision --seal        # zatvaranje templejta – SAMO na templejt maš
 - **✚ Dijagnostika agenata** – Cynet i Zabbix: servis, greške, stvarne konekcije, DNS (poglavlje 16).
 - **⇣ Ažuriraj skriptu sa GitHub-a** – `git pull` uz prikaz šta je novo (poglavlje 11).
 - **◆ Zatvori templejt (seal)** – samo na templejt mašini (poglavlje 17).
+- **✖ Ukloni vm-provision sa ove mašine** – za kraj, kad je mašina sređena (poglavlje 18).
 - **✗ Izlaz**
 
 **Posle svakog koraka** biraš šta dalje:
@@ -803,3 +806,28 @@ Ponudi listu, sve označeno; Space označava ili odznačava:
 Na kraju ponudi gašenje (poweroff). Posle toga u vCenter-u: *Convert to Template* (ili *Clone to Template*). Za trenutnu sesiju istorija se ne čuva.
 
 Napomena: kad se ključevi i machine-id obrišu u templejtu, korak 6 na klonu i dalje radi, ali se tad samo proveri da su ključevi novi.
+
+---
+
+## 18. Uklanjanje vm-provision sa mašine
+
+Meni „✖ Ukloni vm-provision sa ove mašine“ ili `sudo vm-provision --remove`. Za **kraj**, kad je mašina potpuno sređena. Briše skriptu i njene tragove, a **ne dira podešavanja sistema**. Traži da upišeš `UKLONI`, pa poslednju potvrdu, i na kraju radi **reboot**.
+
+**Briše se (po izboru, sve označeno):**
+| Stavka | Šta |
+|--------|-----|
+| Skripta i link | git repo (`/opt/vm-provision`) i link (`/usr/local/sbin/vm-provision`) |
+| Status · log · bekapovi · izveštaji | `/var/lib/vm-provision`, `/var/log/vm-provision.log`, `/root/vm-provision-backup`, `/root/vm-provision-report-*.txt`, `/etc/fstab.bak-*`, podsetnik u `/etc/profile.d` |
+| Kopija Cynet installera sa CD-a | `/root/cynet-install`, mount point `/mnt/vmprov-cdrom` |
+| Servis vmprov-ssh-keygen | ako je ostao od „Zatvori templejt“ |
+| gum i Charm repozitorijum | `gum` paket + `charm.list` / `charm.repo` |
+| Bash istorija | prazni `.bash_history` za root i sve usere |
+| Sistemski logovi (opc.) | uklanja redove sa „vm-provision“ iz tekst logova + journal vacuum |
+
+**Ne dira se** (rezultat pripreme): hostname, useri, mreža, diskovi i fstab, Zabbix, Cynet, NTP, SSH, i cloud-init zaštite (`preserve_hostname`, `disable-network-config`).
+
+**Fajlovi koji ostaju, ali se preimenuju** (da u imenu/sadržaju nema „vm-provision“): cloud-init hostname (`99-preserve-hostname.cfg`), NTP (`50-ntp.conf`, komentari u chrony konfiguraciji). Ovi fajlovi se **ne brišu** jer bi bez njih posle reboot-a stari hostname ili mreža mogli da se vrate.
+
+**Istorija:** opcija prazni `.bash_history` fajlove i čisti istoriju trenutne (root) sesije, što je isto kao `history -c && history -w && unset HISTFILE`. Ako su u istom trenutku otvorene i druge sesije, one svoju istoriju upisuju kad se zatvore — izađi iz njih bez čuvanja (`unset HISTFILE` pa `exit`, ili ih zatvori pre uklanjanja). Skripta na to upozori ako vidi druge ulogovane usere.
+
+Posle reboot-a na mašini ne ostaje trag vm-provision-a, a sva podešavanja rade kao pre.

@@ -2,6 +2,10 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-07 (3)
+- **Uklanjanje vm-provision-a** (meni ✖ ili `--remove`): briše skriptu, link, status, log, bekapove, izveštaje, Cynet kopiju, gum + Charm repo i bash istoriju; preimenuje fajlove koji ostaju (cloud-init, NTP); ne dira podešavanja; čisti istoriju i radi reboot
+- Izveštaj, Cynet kopija i bekapovi dobili promenljive putanje (`VMPROV_REPORT_DIR`, `VMPROV_CYNET_COPY_DIR`) – testovi više ne pišu u `/root`
+
 ## 2026-12-07 (2)
 - **Dijagnostika agenata** (meni ✚ ili `--diag`): Cynet i Zabbix – servis, greške u journal-u/logu, **sa kim agent stvarno razgovara** (`ss`), adrese iz Cynet konfiguracije, DNS (`dig`/`getent`), 443 / 10050 / 10051, lokalni `zabbix_agent2 -t`, komanda za `zabbix_get` sa servera
 - **Cynet**: provera dostupnosti servera (`CYNET_HOSTS` + adrese iz `CynetEPSArguments.txt`) pre instalacije i u završnoj proveri

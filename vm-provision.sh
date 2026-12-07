@@ -35,6 +35,8 @@ STATE_DIR="${VMPROV_STATE_DIR:-/var/lib/vm-provision}"
 VARS="$STATE_DIR/vars"
 LOG_FILE="${VMPROV_LOG_FILE:-/var/log/vm-provision.log}"
 BACKUP_ROOT="${VMPROV_BACKUP_ROOT:-/root/vm-provision-backup}"
+REPORT_DIR="${VMPROV_REPORT_DIR:-/root}"
+CYNET_COPY_DIR="${VMPROV_CYNET_COPY_DIR:-/root/cynet-install}"
 BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
 ROLLBACK_UNIT="vmprov-net-rollback"
 DRY_RUN="${DRY_RUN:-0}"
@@ -1145,7 +1147,7 @@ seal_template() {
         run_sh "Servis vmprov-ssh-keygen (novi ključevi pri boot-u)" "printf '%s\n' '[Unit]' 'Description=vm-provision: novi SSH host kljucevi ako ne postoje' 'ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key' 'Before=ssh.service sshd.service ssh.socket' '' '[Service]' 'Type=oneshot' 'ExecStart=/usr/bin/ssh-keygen -A' '' '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/vmprov-ssh-keygen.service && systemctl daemon-reload && systemctl enable vmprov-ssh-keygen.service"
         run_sh "Brisanje SSH host ključeva" "rm -f /etc/ssh/ssh_host_*" ;;
       "Obriši status"*)
-        run_sh "Status, bekapovi i izveštaji vm-provision-a" "find '$STATE_DIR' -mindepth 1 ! -name .lock -delete; rm -rf '$BACKUP_ROOT' /root/vm-provision-report-*.txt; : > '$LOG_FILE'" ;;
+        run_sh "Status, bekapovi i izveštaji vm-provision-a" "find '$STATE_DIR' -mindepth 1 ! -name .lock -delete; rm -rf '$BACKUP_ROOT' '$REPORT_DIR'/vm-provision-report-*.txt; : > '$LOG_FILE'" ;;
       cloud-init*) run "cloud-init clean --logs" cloud-init clean --logs ;;
     esac
   done <<<"$sel"
@@ -1305,6 +1307,134 @@ step_diag() {
   diag_cynet
   diag_zabbix
   return 0
+}
+
+# ============================ UKLANJANJE vm-provision SA MAŠINE ================
+# Za kraj, kad je mašina sređena: briše skriptu i njene tragove (fajlove, status,
+# log, bekapove, izveštaje, gum + Charm repo, bash istoriju), a NE dira podešavanja
+# sistema (hostname, useri, mreža, diskovi, Zabbix, Cynet, NTP, cloud-init zaštite).
+# Fajlovi koji moraju ostati, a imaju "vm-provision" u imenu/sadržaju, se preimenuju.
+
+# Folder skripte – prihvata se samo ako je to stvarno vm-provision repo
+self_dir_safe() {
+  local d; d=$(dirname "$(readlink -f "$0")")
+  [[ -f $d/vm-provision.sh && -f $d/UPUTSTVO.md ]] && echo "$d"
+}
+# Linkovi (npr. /usr/local/sbin/vm-provision) koji pokazuju na skriptu
+self_links() {
+  local f t; t=$(readlink -f "$0")
+  for f in /usr/local/sbin/* /usr/local/bin/* /usr/sbin/vm-provision /usr/bin/vm-provision; do
+    [[ -L $f && $(readlink -f "$f") == "$t" ]] && echo "$f"
+  done 2>/dev/null
+}
+
+remove_self() {
+  local w sel item dir links who_other f
+  local -a items
+  clear; header "Uklanjanje vm-provision sa ove mašine"
+  if systemctl is-active --quiet "$ROLLBACK_UNIT.timer" 2>/dev/null; then
+    err "Aktivan je mrežni AUTO-ROLLBACK. Prvo potvrdi ili vrati mrežu (glavni meni), pa onda uklanjaj."; return 1
+  fi
+  dir=$(self_dir_safe); links=$(self_links | xargs)
+  gum style --border thick --border-foreground "$C_ERR" --padding "1 2" \
+    "Briše se: skripta (${dir:-folder nije prepoznat – ostaje}), ${links:-link}," \
+    "status, log, bekapovi, izveštaji, kopija Cynet installera sa CD-a, gum + Charm repo, bash istorija." \
+    "NE dira se: hostname, useri, mreža, diskovi/fstab, Zabbix, Cynet, NTP, SSH, cloud-init zaštite." \
+    "Na kraju: reboot."
+  who_other=$(who 2>/dev/null | awk '{print $1}' | sort -u | grep -v "^${SUDO_USER:-root}$")
+  [[ -n $who_other ]] && warn "Ulogovani su i drugi useri ($who_other) – njihova bash istorija se upisuje kad izađu."
+  w=$(ask "Upiši UKLONI za potvrdu" "" "UKLONI") || return 1
+  [[ $w == UKLONI ]] || { warn "Odustato"; return 1; }
+
+  items=(
+    "Skripta i link (git repo vm-provision)"
+    "Status · log · bekapovi · izveštaji · fstab bekapovi"
+    "Kopija Cynet installera sa CD-a i mount point"
+    "Servis vmprov-ssh-keygen (ako je korišćen seal)"
+    "gum i Charm repozitorijum"
+    "Preimenuj fajlove koji ostaju (cloud-init · NTP) – bez imena skripte"
+    "Bash istorija (root i svi useri)"
+  )
+  local opt_logs="Sistemski logovi: ukloni redove sa 'vm-provision' iz tekst logova + journal vacuum"
+  sel=$(gum choose --no-limit --header "Space = označi/odznači, Enter = izvrši (posle toga reboot)" \
+        --selected "$(IFS=,; echo "${items[*]}")" "${items[@]}" "$opt_logs") || return 1
+  [[ -z $sel ]] && return 0
+  confirm "Poslednja potvrda: ukloniti i restartovati mašinu?" || return 1
+
+  # --- sve osim onoga što bi presekло gum/skriptu (to ide na kraju)
+  while read -r item; do
+    [[ -z $item ]] && continue
+    case $item in
+      "Status ·"*)
+        section "Status, log, bekapovi, izveštaji"
+        run_sh "bekapovi i izveštaji" "rm -rf '$BACKUP_ROOT' '$REPORT_DIR'/vm-provision-report-*.txt /etc/fstab.bak-*"
+        run_sh "profile.d podsetnik" "rm -f /etc/profile.d/vm-provision.sh"
+        run_sh "transient jedinice vmprov-*" "systemctl reset-failed 'vmprov-*' 2>/dev/null; true" ;;
+      "Kopija Cynet"*)
+        section "Cynet kopija i mount point"
+        findmnt "$CDROM_MNT" >/dev/null 2>&1 && run "umount $CDROM_MNT" umount "$CDROM_MNT"
+        run_sh "kopija Cynet installera" "rm -rf '$CYNET_COPY_DIR'; rmdir '$CDROM_MNT' 2>/dev/null; true" ;;
+      "Servis vmprov"*)
+        section "Servis vmprov-ssh-keygen"
+        run_sh "vmprov-ssh-keygen" "systemctl disable vmprov-ssh-keygen.service 2>/dev/null; rm -f /etc/systemd/system/vmprov-ssh-keygen.service; systemctl daemon-reload" ;;
+      "Preimenuj"*)
+        section "Fajlovi koji ostaju (bez imena skripte)"
+        [[ -f /etc/cloud/cloud.cfg.d/99-vm-provision-hostname.cfg ]] && \
+          run "cloud-init: 99-preserve-hostname.cfg" mv /etc/cloud/cloud.cfg.d/99-vm-provision-hostname.cfg /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg
+        [[ -f /etc/systemd/timesyncd.conf.d/50-vm-provision.conf ]] && \
+          run "timesyncd: 50-ntp.conf" mv /etc/systemd/timesyncd.conf.d/50-vm-provision.conf /etc/systemd/timesyncd.conf.d/50-ntp.conf
+        for f in $(chrony_src_files); do
+          [[ -f $f ]] && grep -q 'vm-provision' "$f" && run "chrony: komentari u $f" sed -i 's/vm-provision/ntp/g' "$f"
+        done ;;
+      "Sistemski logovi"*)
+        section "Sistemski logovi"
+        run_sh "Redovi sa 'vm-provision' iz tekst logova" \
+          "grep -rlZ 'vm-provision' /var/log --include='*.log' --include=syslog --include=messages --include=secure 2>/dev/null | xargs -0 -r sed -i '/vm-provision/d'"
+        run "journalctl --rotate" journalctl --rotate
+        run "journalctl --vacuum-time=1s" journalctl --vacuum-time=1s ;;
+    esac
+  done <<<"$sel"
+
+  # --- provera šta je ostalo (pre brisanja same skripte, statusa i loga)
+  section "Šta je još ostalo"
+  local left; left=$(find / -xdev \( -iname '*vm-provision*' -o -iname '*vmprov*' \) \
+        ! -path "${dir:-/nema}*" ! -path "$STATE_DIR*" ! -path "$LOG_FILE" 2>/dev/null | head -20)
+  [[ -n $left ]] && { dim "  (van skripte, statusa i loga koji se brišu na kraju):"; sed 's/^/    /' <<<"$left"; } || ok "Ništa van skripte, statusa i loga"
+
+  # --- na kraju: gum, bash istorija, skripta, status, log (posle ovoga nema gum menija)
+  local do_gum=0 do_self=0 do_hist=0
+  grep -q '^gum i Charm' <<<"$sel" && do_gum=1
+  grep -q '^Skripta i link' <<<"$sel" && do_self=1
+  grep -q '^Bash istorija' <<<"$sel" && do_hist=1
+  echo
+  if ((do_gum)); then
+    echo "── gum i Charm repozitorijum"
+    if [[ $DRY_RUN == 1 ]]; then echo "  DRY-RUN – preskočeno"
+    elif [[ $OS_FAMILY == debian ]]; then apt-get -y purge gum >/dev/null 2>&1; rm -f /etc/apt/sources.list.d/charm.list /etc/apt/keyrings/charm.gpg; apt-get update >/dev/null 2>&1
+    else "$PKG" -y remove gum >/dev/null 2>&1; rm -f /etc/yum.repos.d/charm.repo; fi
+  fi
+  if ((do_hist)); then
+    echo "── bash istorija (root i svi useri)"
+    [[ $DRY_RUN == 1 ]] || for f in /root/.bash_history /home/*/.bash_history; do [[ -f $f ]] && : > "$f"; done
+  fi
+  if ((do_self)); then
+    echo "── skripta: ${dir:-(folder nije prepoznat – ostaje)} ${links}"
+    if [[ $DRY_RUN != 1 ]]; then
+      for f in $links; do rm -f "$f"; done
+      [[ -n $dir ]] && rm -rf "$dir"
+    fi
+  fi
+  echo "── status i log vm-provision-a"
+  [[ $DRY_RUN == 1 ]] || { rm -rf "$STATE_DIR"; rm -f "$LOG_FILE"; }
+
+  echo
+  if [[ $DRY_RUN == 1 ]]; then echo "DRY-RUN – reboot je preskočen."; return 0; fi
+  # istorija trenutne (root) sesije – isto što i: history -c && history -w && unset HISTFILE
+  history -c 2>/dev/null; HISTFILE=/dev/null; : > /root/.bash_history 2>/dev/null
+  echo "Gotovo. Za čistu istoriju i ostalih otvorenih sesija izađi iz njih bez čuvanja."
+  echo "Restart za 5 sekundi..."
+  sleep 5
+  systemctl reboot
 }
 
 # ============================ KORACI ==========================================
@@ -2225,7 +2355,7 @@ cy_uninstall() {
   # prvo uninstaller iz domena koji je korišćen, pa bilo koji (disk, pa kopija sa CD-a)
   [[ -n $d && -n $AUTO_DIR && -f $AUTO_DIR/$d/cy_uninstall.sh ]] && un="$AUTO_DIR/$d/cy_uninstall.sh"
   [[ -z $un && -n $AUTO_DIR ]] && un=$(find "$AUTO_DIR" -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
-  [[ -z $un ]] && un=$(find /root/cynet-install -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
+  [[ -z $un ]] && un=$(find "$CYNET_COPY_DIR" -maxdepth 3 -type f -iname 'cy_uninstall*' 2>/dev/null | sort | head -1)
   pkgs=$(cy_pkgs)
   box "Deinstalacija Cynet-a" \
       "Uninstaller:  ${un:-nije nađen}" \
@@ -2303,7 +2433,7 @@ step_cynet() {
   # CD je samo za čitanje – installer se pokreće iz kopije na disku (sa CynetEPSArguments.txt tog domena)
   if [[ $CY_FROM_CD == 1 ]]; then
     section "Kopiranje sa CD-a"
-    copy="/root/cynet-install/${dom//\//_}"
+    copy="$CYNET_COPY_DIR/${dom//\//_}"
     run "mkdir -p $copy" mkdir -p "$copy" || return 1
     run "Kopiranje $dir → $copy" cp -a "$dir/." "$copy/" || return 1
     run "chmod +x" chmod -R u+x "$copy" || return 1
@@ -2723,7 +2853,7 @@ step_final() {
   chk "Reboot nije potreban" no_reboot_required
 
   section "Izveštaj"
-  rep="/root/vm-provision-report-$(hostname)-$(date +%Y%m%d-%H%M).txt"
+  rep="$REPORT_DIR/vm-provision-report-$(hostname)-$(date +%Y%m%d-%H%M).txt"
   {
     echo "=== VM PROVISION IZVEŠTAJ  $(ts) ==="
     echo "OS: $OS_NAME   vm-provision: $(script_version)"
@@ -2880,7 +3010,8 @@ main_menu() {
     done
     items+=("▶ Pokreni sve preostale korake redom" "↺ Resetuj status koraka" "☰ Prikaži log" "? Uputstvo"
             "✚ Dijagnostika agenata (Cynet + Zabbix)"
-            "⇣ Ažuriraj skriptu sa GitHub-a" "◆ Zatvori templejt (seal) – samo na templejt mašini" "✗ Izlaz")
+            "⇣ Ažuriraj skriptu sa GitHub-a" "◆ Zatvori templejt (seal) – samo na templejt mašini"
+            "✖ Ukloni vm-provision sa ove mašine (+ reboot)" "✗ Izlaz")
     sel_args=(); [[ -n $next ]] && sel_args=(--selected "$next")
     sel=$(gum choose --height 24 --header "↑↓ izbor · Enter pokreni   (✓ urađeno, ○ nije)" "${sel_args[@]}" "${items[@]}") || break
     case $sel in
@@ -2891,6 +3022,7 @@ main_menu() {
       "⇣"*) clear; header "Ažuriranje skripte"; self_update; pause ;;
       "✚"*) step_diag; pause ;;
       "◆"*) seal_template; pause ;;
+      "✖"*) remove_self; pause ;;
       "✗"*) break ;;
       *) idx=$(sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' <<<"$sel"); run_from $((10#$idx - 1)) ;;
     esac
@@ -2919,6 +3051,7 @@ usage() {
   echo "  --update   ažuriraj skriptu sa GitHub-a (git pull)"
   echo "  --seal     zatvori templejt pre Convert to Template (samo na templejt mašini)"
   echo "  --diag     dijagnostika agenata: Cynet i Zabbix (servis, greške, konekcije, DNS)"
+  echo "  --remove   ukloni vm-provision i sve tragove sa ove mašine, pa reboot (ne dira podešavanja)"
   echo; for i in "${!STEPS[@]}"; do printf '  %2d. %s\n' $((i+1)) "${STEPS[$i]#*|}"; done
 }
 
@@ -2940,6 +3073,7 @@ while (($#)); do
     --seal)    STEP_ARG=seal ;;
     --update)  STEP_ARG=update ;;
     --diag)    STEP_ARG=diag ;;
+    --remove|--uninstall) STEP_ARG=remove ;;
     --list|-l|--help|-h) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
@@ -2948,7 +3082,7 @@ done
 
 if [[ $EUID -ne 0 ]]; then
   re_args=()
-  case $STEP_ARG in seal) re_args+=(--seal) ;; update) re_args+=(--update) ;; diag) re_args+=(--diag) ;; "") ;; *) re_args+=(--step "$STEP_ARG") ;; esac
+  case $STEP_ARG in seal) re_args+=(--seal) ;; update) re_args+=(--update) ;; diag) re_args+=(--diag) ;; remove) re_args+=(--remove) ;; "") ;; *) re_args+=(--step "$STEP_ARG") ;; esac
   [[ $DRY_RUN == 1 ]] && re_args+=(--dry-run)
   exec sudo "$0" "${re_args[@]}"
 fi
@@ -2983,6 +3117,7 @@ fi
 if [[ $STEP_ARG == seal ]]; then seal_template; exit $?; fi
 if [[ $STEP_ARG == update ]]; then self_update; exit $?; fi
 if [[ $STEP_ARG == diag ]]; then step_diag; exit $?; fi
+if [[ $STEP_ARG == remove ]]; then remove_self; exit $?; fi
 if [[ -n $STEP_ARG ]]; then
   [[ $STEP_ARG =~ ^[0-9]+$ ]] && ((STEP_ARG >= 1 && STEP_ARG <= ${#STEPS[@]})) || { usage; exit 1; }
   confirm_network

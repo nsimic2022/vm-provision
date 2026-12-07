@@ -24,6 +24,7 @@ sudo vm-provision --list        # lista koraka
 sudo vm-provision --diag        # dijagnostika: Cynet i Zabbix (servis, greške, konekcije, DNS)
 sudo vm-provision --update      # ažuriraj skriptu sa GitHub-a
 sudo vm-provision --seal        # zatvori templejt – SAMO na templejt mašini
+sudo vm-provision --remove      # ukloni vm-provision + tragove, pa reboot (ne dira podešavanja)
 ```
 
 Tasteri: ↑↓ izbor · Enter potvrda · ←→ Da/Ne · Space označi (više stavki) · Esc odustani

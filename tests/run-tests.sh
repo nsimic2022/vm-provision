@@ -46,7 +46,7 @@ NP
   # ---- okruženje za ovu distribuciju
   export PATH="$T/mock:$PATH" MOCK_LOG="$W/mock.log" GUM_ANSWERS="$W/answers"
   export OS_RELEASE_FILE=$fx DRY_RUN=1 VMPROV_SOURCE_ONLY=1 AUTO_DIR="$W/auto"
-  export VMPROV_STATE_DIR="$W/state" VMPROV_LOG_FILE="$W/vmprov.log" VMPROV_BACKUP_ROOT="$W/backup"
+  export VMPROV_STATE_DIR="$W/state" VMPROV_LOG_FILE="$W/vmprov.log" VMPROV_BACKUP_ROOT="$W/backup" VMPROV_REPORT_DIR="$W" VMPROV_CYNET_COPY_DIR="$W/cynet-install"
   export MOCK_FAMILY=$fam MOCK_ADMINS="noviuser,tmpadmin"
   if [[ $fam == rhel ]]; then
     export MOCK_UNITS="sshd vmtoolsd zabbix-agent2 cyservice chronyd" MOCK_FW=firewalld MOCK_SELINUX=Enforcing
@@ -224,6 +224,18 @@ EOF
   expect "Dijagnostika: Zabbix mreža"          'Zabbix agent2 – mreža'                  "$out"
   expect "Dijagnostika: Zabbix savet za server" 'zabbix_get -s'                         "$out"
 
+  # ---- 7c) Uklanjanje vm-provision sa mašine (dry-run: ništa se ne briše ni ne rebootuje)
+  out="$W/remove.out"
+  printf '%s\t%s\n' 'Upiši UKLONI' 'UKLONI' 'Poslednja potvrda' 'yes' > "$W/ans_rm"
+  GUM_ANSWERS="$W/ans_rm" /usr/bin/timeout 30 bash -c 'source "$1"; detect_os; remove_self' _ "$SCRIPT" > "$out" 2>&1 </dev/null
+  grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Uklanjanje – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
+  expect "Uklanjanje: ne dira podešavanja (napomena)" 'NE dira se: hostname' "$out"
+  expect "Uklanjanje: bekapovi/izveštaji" 'bekapovi i izveštaji' "$out"
+  expect "Uklanjanje: preimenovanje (ostaju fajlovi)" 'Fajlovi koji ostaju' "$out"
+  expect "Uklanjanje: skripta i status na kraju" 'status i log vm-provision-a' "$out"
+  expect "Uklanjanje: DRY-RUN ne rebootuje" 'DRY-RUN – reboot je preskočen' "$out"
+  expect_no "Uklanjanje: u DRY-RUN nema restarta" 'Restart za 5 sekundi' "$out"
+
   # ---- 8) Zatvaranje templejta (seal) – sve stavke u dry-run
   out="$W/seal.out"
   printf '%s\t%s\n' 'Upiši TEMPLEJT' 'TEMPLEJT' 'Ugasiti mašinu' 'no' 'Preuzeti novu verziju' 'no' > "$W/ans_s"
@@ -251,7 +263,7 @@ run_fresh() {
   touch "$W/cdrom/DOMEN-X/cy_easyinstall" "$W/cdrom/DOMEN-X/cy_uninstall.sh" "$W/cdrom/DOMEN-X/CynetEPSArguments.txt"
   export PATH="$T/mock:$PATH" MOCK_LOG="$W/mock.log" GUM_ANSWERS="$W/answers"
   export OS_RELEASE_FILE=$fx DRY_RUN=1 VMPROV_SOURCE_ONLY=1 AUTO_DIR="$W/emptyauto" OLD_USER_DEFAULT=nepostojeci
-  export VMPROV_STATE_DIR="$W/state" VMPROV_LOG_FILE="$W/vmprov.log" VMPROV_BACKUP_ROOT="$W/backup"
+  export VMPROV_STATE_DIR="$W/state" VMPROV_LOG_FILE="$W/vmprov.log" VMPROV_BACKUP_ROOT="$W/backup" VMPROV_REPORT_DIR="$W" VMPROV_CYNET_COPY_DIR="$W/cynet-install"
   export MOCK_FAMILY=$fam MOCK_INSTALLED="" MOCK_CDROM="$W/cdrom" MOCK_VIRT=vmware MOCK_ADMINS="root"
   if [[ $fam == rhel ]]; then export MOCK_UNITS="sshd" MOCK_FW=firewalld MOCK_SELINUX=Enforcing NET_BACKEND_OVERRIDE=nm
   else export MOCK_UNITS="ssh ssh.socket" MOCK_FW=none MOCK_SELINUX=Disabled NET_BACKEND_OVERRIDE=netplan; fi
@@ -287,8 +299,8 @@ run_fresh() {
   expect "osnovni paketi: chrony instaliran i uključen" '$ systemctl enable --now chrony' "$W/step_base.out"
   expect "Cynet: nađen CD-ROM"                 'CD-ROM / ISO: /dev/sr0 (CYNET_ISO)' "$W/step_cynet.out"
   expect "Cynet: domen sa CD-a"                'Domen: DOMEN-X'                     "$W/step_cynet.out"
-  expect "Cynet: kopija sa CD-a na disk"       "\$ cp -a $W/cdrom/DOMEN-X/. /root/cynet-install/DOMEN-X/" "$W/step_cynet.out"
-  expect "Cynet: pokretanje iz kopije"         '/root/cynet-install/DOMEN-X/cy_easyinstall' "$W/step_cynet.out"
+  expect "Cynet: kopija sa CD-a na disk"       "\$ cp -a $W/cdrom/DOMEN-X/. $W/cynet-install/DOMEN-X/" "$W/step_cynet.out"
+  expect "Cynet: pokretanje iz kopije"         "$W/cynet-install/DOMEN-X/cy_easyinstall" "$W/step_cynet.out"
   expect "Cynet: ponudi izbacivanje CD-a"      'Odmontirati i izbaciti CD'          "$W/step_cynet.out"
   expect "User: nov user sa admin pravom"      "\$ useradd -m -s /bin/bash -G $grp adminuser" "$W/step_user_rename.out"
   expect "Privremeni user: preskočeno"         'Nema privremenog usera'             "$W/step_tmpadmin.out"
