@@ -3,7 +3,7 @@
 📖 **Detaljno uputstvo: [UPUTSTVO.md](UPUTSTVO.md)** (otvara se i iz menija skripte: „? Uputstvo“)
 ⚡ **Brzi start (jedna strana): [BRZI-START.md](BRZI-START.md)** · 📝 **Izmene: [CHANGELOG.md](CHANGELOG.md)**
 
-TUI skripta (bash + [gum](https://github.com/charmbracelet/gum)) za pripremu **Linux servera na više distribucija**: mašine klonirane iz vCenter templejta ili sistema podignutog od nule.
+Interactive TUI tool (Bash + Gum) for post-deployment provisioning, network configuration, and template preparation of multi-OS Linux servers (Ubuntu & RHEL families).
 
 ![Glavni meni vm-provision](docs/glavni-meni.png)
 
