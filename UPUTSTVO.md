@@ -280,7 +280,7 @@ Ne menja ništa. Prikazuje prepoznati OS, **profil i šta nedostaje** (open-vm-t
 
 ### 5. Promena hostname-a
 `hostnamectl` menja samo `/etc/hostname`. Ako `/etc/hosts` ostane sa starim imenom, novo ime se ne razrešava lokalno: `sudo` zna da visi ili da javlja „unable to resolve host“, a programi pucaju na neočekivane načine. Zato korak radi sve odjednom:
-- pita za novo kratko ime i **domen za FQDN** (predlog: `hostname -d` ili prvi `search` domen iz `/etc/resolv.conf`; prazno = bez domena)
+- pita za novo kratko ime i **domen za FQDN**. Polje za domen je **prazno po pravilu** (FQDN se retko upisuje), pa Enter znači „bez domena“ i ne daje grešku; pronađeni domen (`hostname -d` ili prvi `search` iz `/etc/resolv.conf`) se nudi samo kao predlog. Bez domena je FQDN jednak imenu mašine, a `/etc/hosts` dobija red `127.0.1.1  <ime>`.
 - `hostnamectl set-hostname <ime>` i `--pretty <ime>`
 - `/etc/hosts`: red `127.0.1.1  <ime>.<domen> <ime>`
 - ako se staro ime pojavljuje i u **drugim redovima** `/etc/hosts` (npr. `10.x.x.x staro.domen staro`), ponudi zamenu; komentari se ne diraju
