@@ -2,6 +2,12 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-08
+- **Dugački ispisi u pregledaču:** pregled sistema, pregled diskova („0“ i „P“) i dijagnostika otvaraju se u pageru – pomeranje strelicama/PgUp/PgDn, izlaz `q` (kratak ispis ostaje normalan)
+- **Pregled stanja (P):** dodat prikaz mrežnih share-ova – montirani SMB/NFS na ovoj mašini i šta ova mašina deli (Samba/NFS server)
+- **Diskovi, opcija E (zakači tuđi share):** dodat izbor pristupa – čitanje+pisanje (rw) ili samo čitanje (ro); za SMB i NFS se upisuje u fstab (CIFS i restriktivni file/dir mode kod ro)
+- Jasniji natpisi: **E = ZAKAČI tuđi share** (udaljena adresa) vs **F = DELI lokalni folder** (ova mašina = server); dopunjeno uputstvo
+
 ## 2026-12-07 (4)
 - **Cynet pojednostavljen:** izbačena provera/popravka kernela i sysdig DKMS modula iz toka (pravila lažne alarme, npr. `landscape-common` prepoznat kao sysdig). Sada: nema Cynet → instaliraj; ima → proveri da `cyservice` radi (active) i da je u autostartu (enabled), i ponudi pokretanje. Cynet sam rešava drajver (kernel modul ili eBPF).
 

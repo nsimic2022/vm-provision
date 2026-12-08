@@ -39,7 +39,7 @@ Tasteri: ↑↓ izbor · Enter potvrda · ←→ Da/Ne · Space označi (više s
 | 4 | Osnovni paketi | obično „sve je instalirano“ |
 | 5 | Hostname | + domen za FQDN |
 | 6 | SSH ključevi, machine-id, iSCSI | obavezno na svakom klonu |
-| 7 | Diskovi | A = povećan disk · B = nov disk u postojeći LVM · C = nov LVM |
+| 7 | Diskovi | A = povećan disk · B/C = nov disk u LVM · E = zakači tuđi share (rw/ro) · F = deli lokalni folder |
 | 8 | Zabbix | Server= (passive), ServerActive= po potrebi, Hostname= |
 | 9 | Cynet | domen iz `/root/auto` ili ISO; proveri Cynet servere (443); posle instalacije da `cyservice` radi (active + enabled) |
 | 10 | User | `ubuntu` → novo ime + sudo |

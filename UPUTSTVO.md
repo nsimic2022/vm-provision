@@ -231,6 +231,8 @@ Korak 08 završen ✓ – šta dalje?
 ```
 Ako korak nije uspeo, piše „NIJE završen ✗“, pa ga možeš ponoviti.
 
+**Dugačak ispis (pregledi, dijagnostika).** Duge preglede (pregled sistema, „0“ i „P“ u diskovima, dijagnostika agenata) skripta otvara u pregledaču: pomeranje strelicama i PgUp/PgDn, pretraga sa `/`, izlaz sa `q`. Kratak ispis se prikaže normalno. Ceo tok je uvek i u logu („☰ Prikaži log“, takođe pregledač).
+
 **Kako se čita ispis**
 
 ```
@@ -433,9 +435,11 @@ U podmeniju biraš scenario prema onome što je urađeno u vCenter-u. Posle svak
 | **B** Nov disk → postojeći LVM | dodao si disk koji treba da proširi postojeći volumen | `pvcreate` → `vgextend` → biraš koji LV proširuješ (ili prostor ostaje slobodan u VG) |
 | **C** Nov disk → nov LVM | poseban volumen (data, db, backup, logs...) | GPT particija → `pvcreate` → `vgcreate <ime>-vg` → `lvcreate <ime>-lv` → format + **label** → mount → fstab |
 | **D** Nov disk bez LVM-a | jednostavan disk | GPT particija → format + label → mount → fstab |
-| **E** Mrežni share → fstab | treba montirati Windows (SMB) ili NFS share | trajni mount sa `_netdev,nofail,x-systemd.automount` |
-| **F** Deljenje foldera | ovaj server treba da deli folder | Samba (Windows klijenti) ili NFS export (Linux klijenti) |
-| **P** Pregled | – | samo prikaz stanja |
+| **E** ZAKAČI tuđi share → fstab | ovoj mašini treba share sa **drugog servera/NAS-a** (SMB ili NFS) | upisuješ udaljenu adresu (`//server/share` ili `server:/export`); biraš pristup (čitanje+pisanje / samo čitanje); trajni mount `_netdev,nofail,x-systemd.automount` |
+| **F** DELI lokalni folder | **ova mašina** postaje server i deli svoj folder | upisuješ **lokalni** folder; Samba (Windows, uz izbor čitanje/pisanje) ili NFS export (Linux) |
+
+> **E vs F:** E je kad *tebi treba tuđi* share (upisuješ udaljenu adresu). F je kad *ti deliš* folder drugima (upisuješ lokalni folder). Ako ti je ponuđena samo lokalna putanja, u meniju si na F.
+| **P** Pregled | – | prikaz stanja: diskovi, LVM, zauzeće, fstab, i **mrežni share-ovi** (montirani SMB/NFS na ovoj mašini + šta ova mašina deli preko Samba-e/NFS-a) |
 
 **Pravila za fstab (C, D, E)**
 - lokalni diskovi se upisuju **preko UUID-a**: `UUID=…  /mnt/data  ext4  defaults,nofail  0  2` (za xfs je poslednja kolona `0`)

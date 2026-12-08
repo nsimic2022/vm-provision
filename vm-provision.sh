@@ -74,6 +74,11 @@ warn()   { gum style --foreground "$C_WARN" "⚠ $*"; log "WARN $*"; }
 ok()     { gum style --foreground "$C_MAIN" "✓ $*"; log "OK   $*"; }
 err()    { gum style --foreground "$C_ERR" "✗ $*"; log "ERR  $*"; }
 dim()    { gum style "$*"; }   # običan tekst, bez boje
+# Dugačak ispis kroz pager: strelice/PgUp/PgDn za pomeranje, q za izlaz. Kratko → bez pagera.
+page() {
+  if [[ -t 1 ]] && command -v less >/dev/null; then CLICOLOR_FORCE=1 "$@" 2>&1 | less -R -F -X -K
+  else "$@"; fi
+}
 # Širina linija (max 100)
 # Linije su pola širine terminala (između 30 i 50 znakova)
 term_cols() { local c; c=$(( $(tput cols 2>/dev/null || echo 80) / 2 )); ((c > 50)) && c=50; ((c < 30)) && c=30; echo "$c"; }
@@ -1214,8 +1219,9 @@ diag_zabbix() {
   return 0
 }
 
-step_diag() {
-  clear; header "Dijagnostika agenata (Cynet + Zabbix)"
+step_diag() { clear; page __step_diag; }
+__step_diag() {
+  header "Dijagnostika agenata (Cynet + Zabbix)"
   diag_cynet
   diag_zabbix
   return 0
@@ -1351,7 +1357,7 @@ remove_self() {
 
 # ============================ KORACI ==========================================
 
-step_info() {
+__step_info() {
   local users
   users=$(awk -F: '$3>=1000 && $3<65534{print $1}' /etc/passwd | xargs)
   box "Hostname:   $(hostname)" "OS:         $OS_NAME" "Kernel:     $(uname -r)" \
@@ -1386,6 +1392,7 @@ step_info() {
   done
   return 0
 }
+step_info() { page __step_info; }
 
 # sshd traži /run/sshd ("Missing privilege separation directory").
 # Folder je RuntimeDirectory od ssh.service i systemd ga BRIŠE kad se ssh zaustavi
@@ -1765,6 +1772,22 @@ disk_overview() {
   info "Zauzeće:"; df -hT -x tmpfs -x devtmpfs -x squashfs -x overlay
   section "fstab"
   grep -vE '^\s*(#|$)' /etc/fstab
+  section "Mrežni share-ovi"
+  local m ft sh
+  m=$(findmnt -rno TARGET,SOURCE,FSTYPE -t cifs,nfs,nfs4 2>/dev/null)
+  if [[ -n $m ]]; then info "Montirani na ovu mašinu (klijent):"; sed 's/^/  /' <<<"$m"
+  else dim "  Nema montiranih SMB/NFS share-ova (klijent)"; fi
+  ft=$(awk '$1!~/^#/ && ($3=="cifs"||$3=="nfs"||$3=="nfs4"){print}' /etc/fstab 2>/dev/null)
+  [[ -n $ft ]] && { info "U /etc/fstab (mrežni):"; sed 's/^/  /' <<<"$ft"; }
+  if command -v testparm >/dev/null && [[ -f /etc/samba/smb.conf ]]; then
+    sh=$(testparm -s 2>/dev/null | grep -oE '^\[[^]]+\]' | grep -viE '^\[(global|printers|print\$)\]$')
+    [[ -n $sh ]] && { info "Ova mašina deli preko Samba-e (server):"; sed 's/^/  /' <<<"$sh"; } || dim "  Samba: ništa se ne deli"
+  else dim "  Samba: nije podešena (nema smb.conf)"; fi
+  if command -v exportfs >/dev/null && [[ -n $(exportfs -s 2>/dev/null) ]]; then
+    info "Ova mašina deli preko NFS-a (server):"; exportfs -s 2>/dev/null | sed 's/^/  /'
+  elif [[ -s /etc/exports ]] && grep -qvE '^\s*(#|$)' /etc/exports; then
+    info "NFS export (/etc/exports):"; grep -vE '^\s*(#|$)' /etc/exports | sed 's/^/  /'
+  else dim "  NFS: ništa se ne deli"; fi
 }
 
 # A) Postojeći disk povećan u vCenter-u
@@ -1868,12 +1891,15 @@ disk_new_plain() {
 
 # E) Mount mrežnog share-a (SMB/CIFS ili NFS) trajno u fstab
 share_mount() {
-  section "E) Mrežni share → fstab"
+  section "E) Zakači tuđi share (SMB/NFS) → fstab"
   local type src mp user dom pass cred uid opts nm
   type=$(choose "Tip share-a" "SMB / CIFS (Windows share)" "NFS") || return 1
+  local access roopt
+  access=$(choose "Pristup" "Čitanje i pisanje (rw)" "Samo čitanje (ro)") || return 1
+  [[ $access == Samo* ]] && roopt="ro" || roopt="rw"
   if [[ $type == SMB* ]]; then
     ensure_pkg mount.cifs cifs || return 1
-    src=$(ask_req "Share" "" "//server.domen.local/share") || return 1
+    src=$(ask_req "Udaljeni share (sa servera/NAS-a)" "" "//server.domen.local/share") || return 1
     [[ $src == //*/* ]] || { err "Format: //server/share"; return 1; }
     nm=$(basename "$src")
     mp=$(ask_mountpoint "/mnt/$nm") || return 1
@@ -1888,21 +1914,22 @@ share_mount() {
       { echo "username=$user"; echo "password=$pass"; [[ -n $dom ]] && echo "domain=$dom"; } > "$cred"
       chmod 600 "$cred"; ok "Kredencijali: $cred (chmod 600)"
     fi
-    opts="credentials=$cred,uid=$(id -u "$uid"),gid=$(id -g "$uid"),file_mode=0660,dir_mode=0770,vers=3.0,_netdev,nofail,x-systemd.automount"
+    local fm=0660 dm=0770; [[ $roopt == ro ]] && { fm=0440; dm=0550; }
+    opts="credentials=$cred,uid=$(id -u "$uid"),gid=$(id -g "$uid"),file_mode=$fm,dir_mode=$dm,$roopt,vers=3.0,_netdev,nofail,x-systemd.automount"
     fstab_add "$src" "$mp" cifs "$opts" 0
   else
     ensure_pkg mount.nfs nfs-client || return 1
-    src=$(ask_req "NFS export" "" "server:/export/putanja") || return 1
+    src=$(ask_req "Udaljeni NFS export (server:/putanja)" "" "server:/export/putanja") || return 1
     [[ $src == *:/* ]] || { err "Format: server:/putanja"; return 1; }
     mp=$(ask_mountpoint "/mnt/$(basename "${src#*:}")") || return 1
-    opts="defaults,_netdev,nofail,x-systemd.automount"
+    opts="$roopt,_netdev,nofail,x-systemd.automount"
     fstab_add "$src" "$mp" nfs "$opts" 0
   fi
 }
 
 # F) Napravi share iz lokalnog foldera (Samba ili NFS export)
 share_create() {
-  section "F) Deljenje foldera (Samba / NFS)"
+  section "F) Deli lokalni folder (Samba/NFS server)"
   local type dir name users ro clients nopts line
   type=$(choose "Kako deliti folder?" "Samba (SMB – Windows klijenti)" "NFS export (Linux klijenti)") || return 1
   dir=$(ask_req "Folder koji se deli" "" "npr. /mnt/data/share") || return 1
@@ -1955,19 +1982,19 @@ step_disks() {
       "B) NOV disk → ubaci u POSTOJEĆI LVM (VG) i proširi volumen" \
       "C) NOV disk → NOV zaseban LVM + format + label + mount + fstab" \
       "D) NOV disk → bez LVM-a + format + label + mount + fstab" \
-      "E) Mrežni share (SMB/NFS) → trajni mount u fstab" \
-      "F) Napravi share iz foldera (Samba / NFS export)" \
+      "E) ZAKAČI tuđi share (SMB/NFS sa drugog servera/NAS-a) → trajni mount u fstab" \
+      "F) DELI ovaj folder drugima (ova mašina = Samba/NFS server)" \
       "P) Samo pregled stanja" \
       "← Gotovo, nazad") || return 0
     case ${op:0:1} in
-      0) disk_rescan ;;
+      0) page disk_rescan ;;
       A) disk_grow_existing ;;
       B) disk_add_to_vg ;;
       C) disk_new_lvm ;;
       D) disk_new_plain ;;
       E) share_mount ;;
       F) share_create ;;
-      P) disk_overview ;;
+      P) page disk_overview ;;
       *) return 0 ;;
     esac
     pause
