@@ -435,7 +435,7 @@ U podmeniju biraš scenario prema onome što je urađeno u vCenter-u. Posle svak
 | **B** Nov disk → postojeći LVM | dodao si disk koji treba da proširi postojeći volumen | `pvcreate` → `vgextend` → biraš koji LV proširuješ (ili prostor ostaje slobodan u VG) |
 | **C** Nov disk → nov LVM | poseban volumen (data, db, backup, logs...) | GPT particija → `pvcreate` → `vgcreate <ime>-vg` → `lvcreate <ime>-lv` → format + **label** → mount → fstab |
 | **D** Nov disk bez LVM-a | jednostavan disk | GPT particija → format + label → mount → fstab |
-| **E** ZAKAČI tuđi share → fstab | ovoj mašini treba share sa **drugog servera/NAS-a** (SMB ili NFS) | upisuješ udaljenu adresu (`//server/share` ili `server:/export`); biraš pristup (čitanje+pisanje / samo čitanje); trajni mount `_netdev,nofail,x-systemd.automount` |
+| **E** ZAKAČI tuđi share → fstab | ovoj mašini treba share sa **drugog servera/NAS-a** (SMB ili NFS) | upisuješ udaljenu adresu (`//server/share` ili `server:/export`); biraš pristup (čitanje+pisanje / samo čitanje); skripta pre upisa proveri da se server razrešava i da je port otvoren; trajni mount `_netdev,nofail,x-systemd.automount` |
 | **F** DELI lokalni folder | **ova mašina** postaje server i deli svoj folder | upisuješ **lokalni** folder; Samba (Windows, uz izbor čitanje/pisanje) ili NFS export (Linux) |
 
 > **E vs F:** E je kad *tebi treba tuđi* share (upisuješ udaljenu adresu). F je kad *ti deliš* folder drugima (upisuješ lokalni folder). Ako ti je ponuđena samo lokalna putanja, u meniju si na F.
@@ -660,6 +660,9 @@ Očekivano posle koraka 6. Na svom računaru: `ssh-keygen -R <ip-adresa>`.
 
 **Posle promene mreže ne mogu da se povežem**
 Proveri da li je mrežni adapter u vCenter-u na novom VLAN-u. Ako ne potvrdiš, auto-rollback za 10 minuta vraća staru mrežu. Sa vCenter konzole možeš odmah: `sudo vm-provision` → „Ne radi – vrati staru mrežu ODMAH“.
+
+**Mrežni share: „could not resolve address for <ime>“ / `mount -a` padne**
+Ime servera se ne razrešava preko DNS-a. Skripta to proverava pre upisa, a ako ipak padne na `mount -a`, sama vrati stari `/etc/fstab` iz bekapa (ništa nije pokvareno). Proveri: `getent hosts <ime>` (prazno = DNS ne zna za ime), `cat /etc/resolv.conf` (pravi DNS/search?), `nc -zv <ime> 445` (SMB) ili `2049` (NFS). Rešenje: ispravi ime, podesi DNS (korak 13), ili u „Udaljeni share“ upiši **IP umesto imena** (`//10.x.x.x/share`).
 
 **`mount -a` pada posle dodavanja diska**
 Skripta je već vratila stari fstab. Proveri `lsblk -f` i `blkid`, pa pokušaj ponovo.

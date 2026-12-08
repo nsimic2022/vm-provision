@@ -2,6 +2,9 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-08 (2)
+- **Mrežni share (E):** pre upisa u fstab skripta proveri da se server razrešava (DNS) i da je port otvoren (445/2049) i jasno kaže ako ne može, umesto da tek `mount -a` padne. (Ako ipak padne, kao i do sada vraća fstab iz bekapa.)
+
 ## 2026-12-08
 - **Dugački ispisi u pregledaču:** pregled sistema, pregled diskova („0“ i „P“) i dijagnostika otvaraju se u pageru – pomeranje strelicama/PgUp/PgDn, izlaz `q` (kratak ispis ostaje normalan)
 - **Pregled stanja (P):** dodat prikaz mrežnih share-ova – montirani SMB/NFS na ovoj mašini i šta ova mašina deli (Samba/NFS server)

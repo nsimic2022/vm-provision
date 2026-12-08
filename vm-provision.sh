@@ -1889,6 +1889,21 @@ disk_new_plain() {
   fstab_add_uuid "$PART" "$mp" "$fs"
 }
 
+# Proverava da se server share-a razrešava (DNS) i da je port otvoren – PRE upisa u fstab,
+# da korisnik odmah vidi problem umesto da "mount -a" pukne i vrati fstab.
+share_reachable() {   # share_reachable host port
+  local h=$1 pt=$2
+  section "Provera dostupnosti servera"
+  if valid_ip "$h" || getent ahosts "$h" >/dev/null 2>&1; then
+    ok "DNS: $h → $(dns_lookup "$h")"
+    if tcp_ok "$h" "$pt"; then ok "$h:$pt je dostupan"; return 0; fi
+    warn "$h:$pt ne odgovara (server ugašen, firewall ili pogrešan port)"
+  else
+    err "DNS ne razrešava '$h' – 'mount -a' će pući. Proveri ime i DNS (/etc/resolv.conf), ili upiši IP umesto imena."
+  fi
+  confirm "Nastaviti ipak (upis u fstab i mount)?"
+}
+
 # E) Mount mrežnog share-a (SMB/CIFS ili NFS) trajno u fstab
 share_mount() {
   section "E) Zakači tuđi share (SMB/NFS) → fstab"
@@ -1916,6 +1931,8 @@ share_mount() {
     fi
     local fm=0660 dm=0770; [[ $roopt == ro ]] && { fm=0440; dm=0550; }
     opts="credentials=$cred,uid=$(id -u "$uid"),gid=$(id -g "$uid"),file_mode=$fm,dir_mode=$dm,$roopt,vers=3.0,_netdev,nofail,x-systemd.automount"
+    local shost=${src#//}; shost=${shost%%/*}
+    share_reachable "$shost" 445 || return 1
     fstab_add "$src" "$mp" cifs "$opts" 0
   else
     ensure_pkg mount.nfs nfs-client || return 1
@@ -1923,6 +1940,7 @@ share_mount() {
     [[ $src == *:/* ]] || { err "Format: server:/putanja"; return 1; }
     mp=$(ask_mountpoint "/mnt/$(basename "${src#*:}")") || return 1
     opts="$roopt,_netdev,nofail,x-systemd.automount"
+    share_reachable "${src%%:*}" 2049 || return 1
     fstab_add "$src" "$mp" nfs "$opts" 0
   fi
 }
