@@ -566,6 +566,14 @@ zbx_repo_candidates() {
   fi
   return 0
 }
+zbx_exact_versions() {   # tačne verzije zabbix-agent2 u grani $1 (najnovije prvo)
+  local v=${1//./\\.}
+  if [[ $OS_FAMILY == debian ]]; then
+    apt-cache madison zabbix-agent2 2>/dev/null | awk '{print $3}' | grep -E "^(1:)?${v}\\." | sort -Vr | uniq
+  else
+    "$PKG" -q repoquery --qf '%{version}-%{release}\n' zabbix-agent2 2>/dev/null | grep -E "^${v}\\." | sort -Vr | uniq
+  fi
+}
 url_exists() { command -v curl >/dev/null || return 0; curl -fsIL -m 15 -o /dev/null "$1"; }
 # zbx_repo_url X.Y → prvi postojeći URL; bez provere (--any) vraća prvi kandidat
 zbx_repo_url() {
@@ -631,8 +639,33 @@ zbx_uninstall() {
   ok "zabbix-agent2 deinstaliran (stara konfiguracija je u bekapu: $BACKUP_DIR$ZBX_CONF)"
 }
 
+# Zasebni zabbix-agent2 plugin paketi iz repoa (mongodb, postgresql, mssql, ...).
+# Osnovni pluginovi su već ugrađeni u zabbix-agent2; ovo su dodatni, zasebni paketi.
+zbx_plugins_available() {
+  if [[ $OS_FAMILY == debian ]]; then
+    apt-cache search --names-only '^zabbix-agent2-plugin-' 2>/dev/null | awk '{print $1}' | sort -u
+  else
+    "$PKG" -q repoquery --qf '%{name}' 'zabbix-agent2-plugin-*' 2>/dev/null | sort -u
+  fi
+}
+zbx_install_plugins() {
+  local -a avail pk; local sel
+  mapfile -t avail < <(zbx_plugins_available)
+  section "Zabbix agent2 – dodatni pluginovi"
+  if ((${#avail[@]} == 0)); then
+    dim "  Nema zasebnih plugin paketa u repou (osnovni pluginovi su već u agentu)."; return 0
+  fi
+  dim "  Osnovni pluginovi su već u zabbix-agent2. Dole su zasebni paketi – instaliraj samo ono što monitorišeš."
+  sel=$(gum choose --no-limit --header "Space = označi, Enter = instaliraj (ništa = preskoči)" "${avail[@]}") || return 0
+  [[ -z $sel ]] && { dim "  Preskočeno (bez dodatnih pluginova)."; return 0; }
+  mapfile -t pk <<<"$sel"
+  pkg_install "${pk[@]}" || return 1
+  run "Restart zabbix-agent2 (učitavanje pluginova)" systemctl restart zabbix-agent2
+  ok "Instalirani pluginovi: ${pk[*]}"
+}
+
 zbx_install() {
-  local src v url tmp cur exact pkgspec
+  local src v url tmp cur pkgspec pick man
   section "Instalacija zabbix-agent2"
   src=$(choose "Odakle instalirati zabbix-agent2?" \
       "Zvanični Zabbix repozitorijum – izbor verzije (preporučeno)" \
@@ -652,11 +685,9 @@ zbx_install() {
       [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || { err "Format: X.Y (npr. 6.0)"; return 1; }
     fi
     v=${v%% *}
-    exact=$(ask "Tačna verzija agenta (prazno = najnovija u $v, npr. ${v}.48)" "" "${v}.48") || return 1
-    [[ -z $exact || $exact =~ ^$v\.[0-9]+$ ]] || { err "Tačna verzija mora biti u grani $v (npr. $v.48)"; return 1; }
     if [[ $DRY_RUN == 1 ]]; then url=$(zbx_repo_url "$v" --any)
     else url=$(zbx_repo_url "$v") || { err "Zabbix $v nema paket za $OS_NAME na repo.zabbix.com – izaberi drugu verziju"; zbx_repo_candidates "$v" | sed 's/^/    probano: /'; return 1; }; fi
-    box "Zabbix $v${exact:+ (tačno $exact)} za $OS_NAME" "$url"
+    box "Zabbix $v za $OS_NAME" "$url"
 
     # postojeći Zabbix repo druge verzije ili za DRUGU verziju OS-a (npr. focal na noble) mora prvo napolje
     cur=$(zbx_repo_current)
@@ -678,11 +709,6 @@ zbx_install() {
       run "dpkg -i zabbix-release" dpkg -i "$tmp" || { rm -f "$tmp"; return 1; }
       rm -f "$tmp"
       run "apt update" apt-get update || return 1
-      if [[ -n $exact ]]; then
-        local full; full=$(apt-cache madison zabbix-agent2 2>/dev/null | awk -v e="$exact" '$3 ~ "^(1:)?"e"-" {print $3; exit}')
-        [[ -z $full && $DRY_RUN != 1 ]] && { err "Verzija $exact nije u repou. Dostupne:"; apt-cache madison zabbix-agent2 | awk '{print "    "$3}' | head -15; return 1; }
-        pkgspec="zabbix-agent2=${full:-$exact}"
-      fi
     else
       # EPEL ima svoje zabbix pakete – moraju biti isključeni da ne bi bilo mešanja
       if [[ -f /etc/yum.repos.d/epel.repo ]] && ! grep -q '^excludepkgs=.*zabbix' /etc/yum.repos.d/epel.repo; then
@@ -691,13 +717,23 @@ zbx_install() {
       fi
       run "Instalacija zabbix-release $v" "$PKG" -y install "$url" || return 1
       run "$PKG clean all" "$PKG" clean all
-      [[ -n $exact ]] && pkgspec="zabbix-agent2-$exact"
     fi
+    # izbor TAČNE verzije iz liste (repo je sad dodat) – bez ručnog kucanja po pravilu
+    section "Verzija agenta"
+    local -a vers; mapfile -t vers < <(zbx_exact_versions "$v")
+    pick=$(gum choose --header "Koju verziju u grani $v instalirati?" "Najnovija (preporučeno)" "${vers[@]}" "Unesi tačnu verziju ručno") || return 1
+    case $pick in
+      Najnovija*) pkgspec=zabbix-agent2 ;;
+      "Unesi"*)   man=$(ask_req "Tačna verzija (kopiraj iz liste)" "${vers[0]:-}") || return 1
+                  [[ $OS_FAMILY == debian ]] && pkgspec="zabbix-agent2=$man" || pkgspec="zabbix-agent2-$man" ;;
+      *)          [[ $OS_FAMILY == debian ]] && pkgspec="zabbix-agent2=$pick" || pkgspec="zabbix-agent2-$pick" ;;
+    esac
     setvar ZBX_VERSION "$v"
   fi
   pkg_install "$pkgspec" || return 1
   run "enable --now zabbix-agent2" systemctl enable --now zabbix-agent2
   ok "zabbix-agent2 $(pkg_version zabbix-agent2) instaliran"
+  zbx_install_plugins
 }
 
 # Agent već postoji (npr. u vCenter templejtu): zadrži / druga verzija / deinstaliraj

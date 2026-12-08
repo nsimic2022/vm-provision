@@ -321,7 +321,8 @@ Ima svoj podmeni, opisan u [poglavlju 7](#7-korak-7--diskovi-i-storage).
 
 **Instalacija** (agent ne postoji ili se menja verzija):
 - **zvanični Zabbix repozitorijum** (preporučeno), izbor verzije: **8.0 LTS, 7.4, 7.2, 7.0 LTS, 6.4, 6.0 LTS, 5.0 LTS** ili unos druge (X.Y)
-- po želji **tačna verzija** agenta, npr. `6.0.48` (prazno = najnovija u toj grani)
+- posle dodavanja repoa, **tačna verzija se bira iz liste** dostupnih u toj grani (ili „Najnovija“); kucanje je samo opcija „Unesi ručno“, da se izbegne ponavljanje greške oko decimala
+- **dodatni pluginovi** (zasebni paketi: `zabbix-agent2-plugin-mongodb`, `-postgresql`, `-mssql`...) biraju se iz liste posle instalacije agenta; osnovni pluginovi su već ugrađeni u `zabbix-agent2`
 - **Agent mora biti iste ili starije verzije od Zabbix servera/proxy-ja.** Noviji server radi sa starijim agentima, a agent noviji od servera nije podržan. Verzija se zato bira prema serveru/proxy-ju, a ne prema mašini: ista verzija važi za sve mašine koje rade sa tim serverom.
 - skripta pre instalacije proveri da za izabranu verziju **postoji paket za ovaj OS** (npr. stare verzije nemaju pakete za Ubuntu 26.04 ili RHEL 10) i javi ako ne postoji
 - **postojeći Zabbix repo druge verzije, ili za drugu verziju OS-a** (npr. repo za Ubuntu 20.04 „focal“ na Ubuntu 24.04 „noble“) skripta prepozna i ponudi da ga zameni. Takav pogrešan repo je čest uzrok greške `zabbix-agent2 : Depends: libssl1.1`: paketi za 20.04 traže biblioteku koje na 24.04 nema.

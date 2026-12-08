@@ -2,6 +2,10 @@
 
 Najnovije prvo. Verzija skripte koja radi na mašini vidi se u zaglavlju menija (git commit i datum).
 
+## 2026-12-08 (3)
+- **Zabbix verzija bez kucanja:** major verzija (8.0 LTS … 5.0) iz liste, pa se posle dodavanja repoa **tačna verzija bira iz ponuđenih** (ili „Najnovija“); ručni unos ostaje samo kao opcija – nema više ponavljanja greške oko decimala
+- **Zabbix dodatni pluginovi:** pri instalaciji agenta ponuđen izbor zasebnih plugin paketa (`zabbix-agent2-plugin-mongodb`, `-postgresql`, `-mssql`...)
+
 ## 2026-12-08 (2)
 - **Mrežni share (E):** pre upisa u fstab skripta proveri da se server razrešava (DNS) i da je port otvoren (445/2049) i jasno kaže ako ne može, umesto da tek `mount -a` padne. (Ako ipak padne, kao i do sada vraća fstab iz bekapa.)
 

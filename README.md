@@ -30,7 +30,7 @@ Koraci idu redom kroz meni, svaki traži potvrdu, nudi trenutne vrednosti kao po
 | 5 | Hostname (+ `/etc/hosts`, cloud-init) |
 | 6 | Identitet klona: nove SSH host ključeve (poređenje staro/novo), novi `machine-id`, iSCSI initiator, random-seed |
 | 7 | Diskovi i storage – meni: proširenje (growpart/LVM), nov disk u postojeći ili nov LVM, label, fstab preko UUID-a, SMB/NFS mount, Samba/NFS share |
-| 8 | Zabbix agent2 – instalacija (**izbor verzije 8.0 … 5.0, i tačna verzija**), **zamena verzije ili deinstalacija** postojećeg agenta, popravka pogrešnog repoa, `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
+| 8 | Zabbix agent2 – instalacija (**verzija 8.0 … 5.0 i tačna verzija iz liste**, **dodatni pluginovi**: mongodb/postgresql/mssql…), zamena verzije ili deinstalacija, popravka pogrešnog repoa, `Server=` / `ServerActive=` / `Hostname=`, firewall 10050 |
 | 9 | Cynet – instalacija / deinstalacija, sa diska **ili CD-ROM-a / ISO-a**, domeni se čitaju iz podfoldera; provera dostupnosti Cynet servera (443); posle instalacije provera da `cyservice` radi (active + enabled) |
 | 10 | User: preimenovanje usera iz templejta (`usermod -l`, `-d -m`, `groupmod -n`, `chfn`) + admin pravo (`sudo` / `wheel`), ili **nov user sa admin pravom** |
 | 11 | Update – završni |

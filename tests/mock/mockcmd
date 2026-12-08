@@ -71,8 +71,22 @@ dpkg-query)
 dpkg)
   [[ $1 == -l ]] && for p in $MOCK_INSTALLED; do echo "ii  $p  1.0  amd64  mock"; done
   exit 0 ;;
+apt-cache)
+  if [[ "$*" == *"zabbix-agent2-plugin-"* ]]; then
+    echo "zabbix-agent2-plugin-mongodb - Zabbix agent 2 MongoDB plugin"
+    echo "zabbix-agent2-plugin-postgresql - Zabbix agent 2 PostgreSQL plugin"
+  elif [[ "$*" == madison* || "$*" == *madison* ]]; then
+    echo " zabbix-agent2 | 1:7.4.5-1+ubuntu24.04 | repo"
+    echo " zabbix-agent2 | 1:6.0.48-1+ubuntu24.04 | repo"
+  fi
+  exit 0 ;;
 dnf|yum)
   [[ $1 == needs-restarting ]] && exit 0
+  if [[ "$*" == *repoquery* && "$*" == *zabbix-agent2-plugin* ]]; then
+    echo "zabbix-agent2-plugin-mongodb"; echo "zabbix-agent2-plugin-postgresql"
+  elif [[ "$*" == *repoquery* && "$*" == *zabbix-agent2* ]]; then
+    echo "7.4.5-release1.el9"; echo "6.0.48-release1.el9"
+  fi
   exit 0 ;;
 apt-get|apt-cache|apt-config|ss|journalctl|cloud-init|update-grub|modprobe|useradd|eject|umount|install|netplan|dpkg-reconfigure|restorecon|semanage|chcon|hostnamectl|usermod|groupmod|chfn|userdel|loginctl|pkill|parted|partprobe|udevadm|pvcreate|vgcreate|lvcreate|pvresize|vgextend|lvextend|resize2fs|xfs_growfs|mkfs.ext4|mkfs.xfs|growpart|chronyc|systemd-run|ssh-keygen|sshd|zabbix_agent2|curl|testparm|exportfs|smbpasswd|pdbedit|mount|visudo|chpasswd|ping)
   exit 0 ;;

@@ -69,6 +69,8 @@ Hostname= u zabbix	ime mašine
 Diskovi i storage	Gotovo
 Kako primeniti	ROLLBACK
 Zabbix verzija	^7\.4
+Koju verziju u grani	Najnovija
+Enter = instaliraj	mongodb
 NTP serveri	ntp1.lab.local, 10.20.1.1
 EOF
 
@@ -177,6 +179,9 @@ EOF
   fi
   if [[ $fam == rhel ]]; then expect "Zabbix install: paket zabbix-agent2" '$ dnf -y install zabbix-agent2' "$out"
   else expect "Zabbix install: paket zabbix-agent2" 'apt-get install -y zabbix-agent2' "$out"; fi
+  expect "Zabbix: ponuđeni pluginovi (mongodb)" 'zabbix-agent2-plugin-mongodb' "$out"
+  if [[ $fam == rhel ]]; then expect "Zabbix: instaliran plugin" '$ dnf -y install zabbix-agent2-plugin-mongodb' "$out"
+  else expect "Zabbix: instaliran plugin" 'apt-get install -y zabbix-agent2-plugin-mongodb' "$out"; fi
 
   # ---- 5) Zabbix VEĆ instaliran (kao u templejtu): deinstalacija i zamena drugom verzijom
   out="$W/zbx_uninstall.out"
@@ -189,13 +194,14 @@ EOF
   expect "Zabbix: deinstalacija – uklonjen repo" 'Uklanjanje zabbix-release' "$out"
 
   out="$W/zbx_reinstall.out"
-  printf '%s\t%s\n' 'je već instaliran' 'drugu verziju' 'Zabbix verzija agenta' '^6\.0' 'Tačna verzija' '6.0.48' > "$W/ans_re"
+  printf '%s\t%s\n' 'je već instaliran' 'drugu verziju' 'Zabbix verzija agenta' '^6\.0' 'Koju verziju u grani' '6.0.48' > "$W/ans_re"
   GUM_ANSWERS="$W/ans_re" MOCK_INSTALLED="$MOCK_INSTALLED zabbix-agent2" \
     /usr/bin/timeout 20 bash -c 'source "$1"; ZBX_CONF="$2"; detect_os; step_zabbix' _ "$SCRIPT" "$W/zabbix_agent2.conf" > "$out" 2>&1 </dev/null
   grep -qE 'command not found|unbound variable|syntax error' "$out" && fail "Zabbix zamena verzije – bash greška: $(grep -m1 -E 'command not found|unbound variable|syntax error' "$out")"
   expect "Zabbix: zamena – repo 6.0" '/zabbix/6.0/' "$out"
-  if [[ $fam == rhel ]]; then expect "Zabbix: tačna verzija 6.0.48" '$ dnf -y install zabbix-agent2-6.0.48' "$out"
-  else expect "Zabbix: tačna verzija 6.0.48" 'apt-get install -y zabbix-agent2=6.0.48' "$out"; fi
+  expect "Zabbix: tačna verzija iz liste (6.0.48)" '6.0.48' "$out"
+  if [[ $fam == rhel ]]; then expect "Zabbix: instalacija tačne verzije" '$ dnf -y install zabbix-agent2-6.0.48' "$out"
+  else expect "Zabbix: instalacija tačne verzije" 'apt-get install -y zabbix-agent2=1:6.0.48' "$out"; fi
 
   # ---- 6) Cynet: dostupnost servera (CYNET_HOSTS + adrese iz CynetEPSArguments.txt)
   out="$W/cy_net.out"
